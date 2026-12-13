@@ -870,25 +870,66 @@ static void sp_out_leave_locked(int wid) {
 }
 #ifdef SP_THREADS
 static void sched_unplace_locked(int wid);
+static int sched_may_need_unplace(int wid);
 #endif
+/* PROTOTYPE (K-072): leave and re-enter the world without g_sched_lock when
+   nothing needs coordinating. The collector stores g_stw_active (seq_cst) and
+   then loads g_nnative; a worker updates g_nnative (seq_cst) and then loads
+   g_stw_active, so at least one of the two sees the other. */
+static void sp_native_enter_fast(int wid) {
+  sp_stw_publish_locked();   /* touches this worker's and this fiber's data only */
+  if (wid >= 0 && wid < SP_MAX_WORKERS) {
+    sp_Fiber *root = sp_fiber_worker_root();
+    g_native_nfiber[wid] = 0;
+    if (sp_fiber_current) g_native_fiber[wid][g_native_nfiber[wid]++] = sp_fiber_current;
+    if (root && root != sp_fiber_current) g_native_fiber[wid][g_native_nfiber[wid]++] = root;
+    SP_ATOMIC_STORE(&g_native_out[wid], (unsigned char)SP_OUT_NATIVE, __ATOMIC_SEQ_CST);
+  }
+  SP_ATOMIC_FETCH_ADD(&g_nnative, 1, __ATOMIC_SEQ_CST);
+  int slow = SP_ATOMIC_LOAD(&g_stw_active, __ATOMIC_SEQ_CST);
+#ifdef SP_THREADS
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (sched_may_need_unplace(wid)) slow = 1;
+#endif
+  if (!slow) return;
+  SCHED_LOCK();
+  if (g_stw_active && g_nparked + SP_ATOMIC_LOAD(&g_nnative, __ATOMIC_SEQ_CST) >= sp_active_workers - 1)
+    pthread_cond_signal(&g_stw_request);
+#ifdef SP_THREADS
+  sched_unplace_locked(wid);
+#endif
+  SCHED_UNLOCK();
+}
+static void sp_native_leave_fast(int wid) {
+  SP_ATOMIC_FETCH_SUB(&g_nnative, 1, __ATOMIC_SEQ_CST);
+  if (SP_ATOMIC_LOAD(&g_stw_active, __ATOMIC_SEQ_CST)) {
+    /* a collection is running: count ourselves out again and take the
+       locked way back, which parks until it is over */
+    SP_ATOMIC_FETCH_ADD(&g_nnative, 1, __ATOMIC_SEQ_CST);
+    SCHED_LOCK();
+    sp_out_leave_locked(wid);
+    SCHED_UNLOCK();
+    return;
+  }
+  if (wid >= 0 && wid < SP_MAX_WORKERS) { SP_ATOMIC_STORE(&g_native_out[wid], 0, __ATOMIC_RELEASE); g_native_nfiber[wid] = 0; }
+  if (SP_ATOMIC_LOAD(&g_cs_unclaimed, __ATOMIC_RELAXED) > 0) sp_cs_owner_run(sp_worker_id);
+  if (g_cs_full && sp_slab_on > 0 && sp_cs_chunks_settled(sp_worker_id)) sp_slab_release_worker(sp_worker_id);
+}
 void sp_native_enter(void) {
   if (g_native_depth++ > 0) return;
   if (!g_workers_started) { g_native_noop = 1; return; }   /* one worker, no collector to leave the world for */
-  SCHED_LOCK();
   /* a collection already running: park through it first, as a poll would */
-  if (g_stw_active) sp_stw_park_locked();
-  sp_out_enter_locked(sp_worker_id, SP_OUT_NATIVE);
-#ifdef SP_THREADS
-  sched_unplace_locked(sp_worker_id);
-#endif
-  SCHED_UNLOCK();
+  if (SP_ATOMIC_LOAD(&g_stw_active, __ATOMIC_SEQ_CST)) {
+    SCHED_LOCK();
+    if (g_stw_active) sp_stw_park_locked();
+    SCHED_UNLOCK();
+  }
+  sp_native_enter_fast(sp_worker_id);
 }
 void sp_native_leave(void) {
   if (--g_native_depth > 0) return;
   if (g_native_noop) { g_native_noop = 0; return; }
-  SCHED_LOCK();
-  sp_out_leave_locked(sp_worker_id);
-  SCHED_UNLOCK();
+  sp_native_leave_fast(sp_worker_id);
 }
 /* An ffi_callback from inside a blocking call runs Ruby, so it comes back into
    the world for the method and goes out again when the method has returned:
@@ -2002,7 +2043,9 @@ static int sched_place_unstarted(int wid, sp_thread *t) {
   if (best == wid || (wid > 0 && SP_ATOMIC_LOAD(&g_wslot[wid].pinned, __ATOMIC_RELAXED) <= bestn)) return 0;   /* here is as good */
   t->home_wid = (short)best; t->placed = 1; SP_ATOMIC_FETCH_ADD(&g_wslot[best].pinned, 1, __ATOMIC_RELAXED);
   lrq_push(best, t);
-  sched_wake_home(best);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (SP_ATOMIC_LOAD(&g_native_out[best], __ATOMIC_SEQ_CST) == SP_OUT_NATIVE) sched_unplace_locked(best);
+  else sched_wake_home(best);
   return 1;
 }
 #endif
@@ -2013,6 +2056,11 @@ static int sched_place_unstarted(int wid, sp_thread *t) {
    unpinned, for another worker, a new helper or main's stranded sweep,
    which main runs when it wakes: main waiting in its pump while this worker
    went out has to look again. PRE: sched lock held. */
+static int sched_may_need_unplace(int wid) {
+  if (wid <= 0 || wid >= SP_MAX_WORKERS) return 0;
+  return SP_ATOMIC_LOAD(&g_lrq[wid].head, __ATOMIC_SEQ_CST) || SP_ATOMIC_LOAD(&g_grq.head, __ATOMIC_SEQ_CST) ||
+         SP_ATOMIC_LOAD(&g_lrq_unstarted, __ATOMIC_SEQ_CST);
+}
 static void sched_unplace_locked(int wid) {
   if (wid <= 0 || wid >= SP_MAX_WORKERS) return;
   if (!SP_ATOMIC_LOAD(&g_lrq[wid].head, __ATOMIC_RELAXED)) {
