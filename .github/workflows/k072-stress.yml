@@ -1,0 +1,23 @@
+name: k072-stress
+on:
+  push:
+    branches: ['gate/k072-**']
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: make deps && make -j"$(nproc)" all
+      - name: stress
+        run: |
+          set +e
+          ./bin/spinel test/ffi_blocking_gc_stress.rb -o /tmp/stress || exit 1
+          fails=0
+          for i in $(seq 1000); do
+            out=$(SPINEL_WORKERS=8 timeout 30 /tmp/stress 2>&1); rc=$?
+            if [ "$out" != "bad=0" ] || [ $rc != 0 ]; then fails=$((fails+1)); echo "run $i rc=$rc ${out:0:200}"; fi
+            [ $((i % 100)) = 0 ] && echo "stress $i/1000 fails=$fails"
+          done
+          [ $fails = 0 ]
