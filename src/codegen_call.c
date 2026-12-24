@@ -35561,7 +35561,10 @@ static void emit_call_body_ordinary(Compiler *c, int id, Buf *b) {
   /* a `&.` whose answer has no C nil (a Rational, a Complex, an is_a?'s
      boolean) is poly: the safe navigation arms below box the answer these
      three arms render plain, and come back here for it */
-  int sn_first = recv >= 0 && nt_safe_nav(nt, id) && g_cg.arm.sn_skip != id && repr_of(c, id).kind == RK_BOXED;
+  /* (so does a Proc or curried receiver, which can be nil: its intrinsics
+     among those arms answer a plain C value, so the guard goes first) */
+  int sn_first = recv >= 0 && nt_safe_nav(nt, id) && g_cg.arm.sn_skip != id &&
+                 (repr_of(c, id).kind == RK_BOXED || repr_as_ty(c, recv) == TY_PROC || repr_as_ty(c, recv) == TY_CURRY);
   if (!sn_first && emit_socket_option_cmethod(c, b, name, recv, argc, argv)) return;
   if (!sn_first && emit_or_take_back(c, id, b, emit_numeric_coerce_call)) return;
 
