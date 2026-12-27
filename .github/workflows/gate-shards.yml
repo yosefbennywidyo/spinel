@@ -224,3 +224,34 @@ jobs:
         if: always()
         run: |
           grep -E 'scale-test|bench|optcarrot|Rubyboy|checksum|: pass|FAIL|ERR' leg.log | tail -40 || true
+
+  # Fork-only: the emitted C against the parent commit's src/analyze.c
+  cdiff:
+    name: cdiff ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - name: Fetch libprism sources
+        run: make deps
+      - name: Build the base and the fixed compiler
+        run: |
+          set -e
+          git show b45a4e5f064477665c27835467c2a5b6d46e1feaoc) all
+          cp bin/spinel /tmp/spinel.base
+          git checkout src/analyze.c
+          rm -f build/csrc/analyze.o
+          make -j$(nproc) all
+          cp /tmp/spinel.base bin/spinel.base
+          cmp -s bin/spinel bin/spinel.base && { echo "base and fix are the same binary"; exit 1; } || true
+      - name: cdiff
+        run: python3 -I .github/cdiff.py ${{ matrix.shard }} 4
