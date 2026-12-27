@@ -63154,7 +63154,9 @@ static void renarrow_run_loop(Compiler *c, RenarrowState *st, int widened0, int 
 
     int rssame = c->nscopes == rsn;
     for (int q = 0; rssame && q < rsn; q++) rssnap[q] = c->scopes[q].ret;
-    if (AN_PASS("infer_return_types", infer_return_types(c))) {
+    /* (called bare, not through AN_PASS: the re-narrow's passes are not the rounds', and --timing's `calls` of
+       the return pass is one per round -- tools/timing_check.sh holds it to total_rounds) */
+    if (infer_return_types(c)) {
       if (!rssame || c->nscopes != rsn) ch = ch_other = 1;
       for (int q = 0; q < rsn && !ch_other; q++)
         if (!rsrec[q] && c->scopes[q].ret != rssnap[q]) ch = ch_other = 1;
