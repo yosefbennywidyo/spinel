@@ -73,7 +73,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: "test 1/8", cmd: "make -j$(nproc) test TEST_SHARD=1/8 OPT=-O1 TEST_PLAN_CHECK=--plan-check" }
+          - { leg: "test 1/8", cmd: "make -k -j$(nproc) test TEST_SHARD=1/8 OPT=-O1 TEST_PLAN_CHECK=--plan-check" }
           - { leg: "test 2/8", cmd: "make -j$(nproc) test-corpus TEST_SHARD=2/8 OPT=-O1 TEST_PLAN_CHECK=--plan-check" }
           - { leg: "test 3/8", cmd: "make -j$(nproc) test-corpus TEST_SHARD=3/8 OPT=-O1 TEST_PLAN_CHECK=--plan-check" }
           - { leg: "test 4/8", cmd: "make -j$(nproc) test-corpus TEST_SHARD=4/8 OPT=-O1 TEST_PLAN_CHECK=--plan-check" }
@@ -99,6 +99,7 @@ jobs:
         run: |
           grep -E 'Tests:|FAIL|ERR' leg.log | tail -40 || true
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: plan-${{ strategy.job-index }}
           path: build/test-results/**/*.plan
@@ -113,6 +114,7 @@ jobs:
   plan-check:
     name: plan-check
     needs: corpus
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
