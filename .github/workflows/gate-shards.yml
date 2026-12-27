@@ -246,7 +246,7 @@ jobs:
       - name: Build the base and the fixed compiler
         run: |
           set -e
-          git show b45a4e5f064477665c27835467c2a5b6d46e1feaoc) all
+          git show b45a4e5f064477665c27835467c2a5b6d46e1fea:src/analyze.c > src/analyze.c
           cp bin/spinel /tmp/spinel.base
           git checkout src/analyze.c
           rm -f build/csrc/analyze.o
