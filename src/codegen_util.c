@@ -1688,6 +1688,31 @@ static int untyped_call_held_boxed(const Compiler *c, int id) {
   return memo[id] == 1;
 }
 
+/* The block whose own tail is the value of the yield spliced here: the
+   yield's block, or, where that one ends in a yield again (`wrap { yield }`,
+   or the `{ |__fwd| yield __fwd }` a named &block forwards as), the block a
+   level further out that the splice runs (#4495). Each block passed on the
+   way can also leave with a `next v`: *next is the join of those, the
+   answering block's own included, and *carried whether the first block has
+   one (its splice then ends in a carrier). -1 with no block here. */
+int yield_answering_block(const Compiler *c, TyKind *next, int *carried) {
+  const NodeTable *nt = c->nt;
+  int blk = g_cg.yield.block_id;
+  *next = TY_UNKNOWN; *carried = 0;
+  for (int k = 1; blk >= 0; k++) {
+    int body = nt_ref(nt, blk, "body"), n = 0;
+    const int *st = body >= 0 ? nt_arr(nt, body, "body", &n) : NULL;
+    TyKind nx = n > 0 ? block_next_value_ntype(c, body) : TY_UNKNOWN;
+    if (!ty_is_unknown_or_void(nx)) {
+      *next = *next == TY_UNKNOWN ? nx : ty_unify(*next, nx);
+      if (k == 1) *carried = 1;
+    }
+    if (n <= 0 || nt_kind(nt, st[n - 1]) != NK_YieldNode || yield_block_out(k) < 0) break;
+    blk = yield_block_out(k);
+  }
+  return blk;
+}
+
 int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   /* an untyped call that is held boxed reads as the box: the emitters around
      it took an untyped value as it is, and the box went raw into a String
@@ -1737,25 +1762,19 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   const int *bb = bbody >= 0 ? nt_arr(c->nt, bbody, "body", &bn) : NULL;
   if (bn <= 0 || !bb) return 0;
   int tail = bb[bn - 1];
-  /* A block whose tail is itself a yield (`wrap { yield }`, or the
-     `{ |__fwd| yield __fwd }` a named &block forwards as) answers what the
-     block one level out answers, the one the splice will run: the same
-     rule emit_boxed applies (#4495), so the two agree on the type of one
-     node, a level further out for each tail that is a yield again. That
-     tail's own cache is the union over every expansion. */
-  for (int k = 1; nt_kind(c->nt, tail) == NK_YieldNode &&
-                  yield_block_out(k) >= 0; k++) {
-    int fbody = nt_ref(c->nt, yield_block_out(k), "body");
-    int fn = 0; const int *fb = fbody >= 0 ? nt_arr(c->nt, fbody, "body", &fn) : NULL;
-    if (fn <= 0 || !fb) break;
-    tail = fb[fn - 1];
-  }
+  /* The answer is the tail of the block the splice runs last
+     (yield_answering_block, as emit_boxed reads it): a tail yield's own
+     cache is the union over every expansion. */
+  TyKind nx; int carried;
+  int ab = yield_answering_block(c, &nx, &carried);
+  int abody = nt_ref(c->nt, ab, "body"), an = 0;
+  const int *as = abody >= 0 ? nt_arr(c->nt, abody, "body", &an) : NULL;
+  if (an > 0) tail = as[an - 1];
   TyKind bt = comp_ntype_settled(c, tail);
   /* a `next v` leaves the block with v: the value is the tail OR any next
      (`{ |i| next 7 if i == 1; nil }` is 7 or nil, not nil). A void tail (a
      `raise`) beside a `next v` joins as nil, as yield_value_type's does:
      the site's value is v's, not another site's. */
-  TyKind nx = block_next_value_ntype(c, bbody);
   if (bt == TY_VOID && !ty_is_unknown_or_void(nx)) bt = TY_NIL;
   /* only a CONCRETE per-site answer overrides the cache; an unresolved tail
      leaves the node's own (unified) type in place */
@@ -1812,6 +1831,7 @@ CgEmitState g_cg = {
     .sn_proc_node = -1,
     .sn_skip = -1,
     .one_elem_raw = -1,
+    .poly_new_skip = -1,
   },
 };
 
@@ -3195,6 +3215,15 @@ void emit_param_cell_fresh(Compiler *c, int blk, const char *pname, Buf *b, int 
   char pcell_buf[SP_NAMES_BUF];
   emit_fresh_cell(c, plv, cell_var_name(prn, pcell_buf, sizeof pcell_buf), b, indent);
 }
+/* The local a Symbol's to_proc or `&s` binds the Symbol to where it is
+   evaluated (__svs_N, __svq_N) is one per evaluation, not one per method: a
+   proc made at each pass of a while kept the cell the next pass wrote, and
+   every one sent the last Symbol. */
+void emit_symbol_bind_cell_fresh(Compiler *c, LocalVar *lv, const char *name, Buf *b, int indent) {
+  if (!lv || !lv->is_cell || !name || (strncmp(name, "__svs_", 6) != 0 && strncmp(name, "__svq_", 6) != 0)) return;
+  char cellv_buf[SP_NAMES_BUF];
+  emit_fresh_cell(c, lv, cell_var_name(rename_local(name), cellv_buf, sizeof cellv_buf), b, indent);
+}
 void emit_block_locals_reset(Compiler *c, int blk, Buf *b, int indent) {
   if (blk < 0) return;
   int nloc = 0;
@@ -3456,23 +3485,6 @@ int civ_defined_probed(Compiler *c, const char *nm) {
   if (any_dynamic) return 1;
   for (int i = 0; i < nnames; i++) if (sp_streq(names[i], nm)) return 1;
   return 0;
-}
-/* Does the program list or remove main's ivars (`instance_variables`, `remove_instance_variable`, on a receiver that
-   can be main)? Each of main's slots then carries the assigned flag, which counts the assignments: the list is in
-   their order. */
-int main_ivars_ordered(Compiler *c) {
-  static const NodeTable *seen_nt;
-  static int seen_count = -1, ans;
-  if (seen_nt == c->nt && seen_count == c->nt->count) return ans;
-  static const char *const names[] = { "instance_variables", "remove_instance_variable" };
-  ans = 0;
-  for (int i = 0; i < 2 && !ans; i++)
-    for (int id = an_calls_named_first(c, names[i]); id >= 0 && !ans; id = an_calls_named_next(id)) {
-      int r = nt_ref(c->nt, id, "receiver");
-      ans = r >= 0 && comp_ntype(c, r) == TY_POLY;
-    }
-  seen_nt = c->nt; seen_count = c->nt->count;
-  return ans;
 }
 /* Does class `cid`'s class-level slot for `nm` carry the assigned flag? */
 int civ_slot_flagged(Compiler *c, int cid, const char *nm) {
@@ -4115,6 +4127,16 @@ int anon_class_text(Compiler *c, int ci, const char *obj, const char *head, Buf 
   buf_printf(b, "}); if (_d%d != _nd%d || !_nm%d) { const char *_m%d = sp_anon_text(\"%s\", _d%d); _nm%d = _m%d; _nd%d = _d%d; } _nm%d; })",
              t, t, t, t, head, t, t, t, t, t, t);
   return 1;
+}
+
+/* A NoMethodError's words up to the class of the instance `name` was called
+   on, vis what refused the call (public: no such method), as C literal text
+   for anon_class_text. The caller frees it. */
+char *nomethod_instance_head(int vis, const char *name) {
+  Buf h = {0};
+  if (vis == SP_VIS_PUBLIC) buf_printf(&h, "undefined method '%s' for an instance of ", c_lit_text(name));
+  else buf_printf(&h, "%s method '%s' called for an instance of ", vis == SP_VIS_PRIVATE ? "private" : "protected", c_lit_text(name));
+  return h.p;
 }
 
 /* The words `unsupported` refuses node id in, into msg; answers what the
@@ -6286,22 +6308,34 @@ void emit_c_escaped_n(Buf *b, const char *s, size_t len) {
 void emit_c_escaped(Buf *b, const char *s) {
   if (s) emit_c_escaped_n(b, s, strlen(s));
 }
+/* b's text as a name kept for the compile, one copy per distinct text */
+static const char *buf_keep(Buf *b) {
+  const char *kept = sp_name_keep(b->p);
+  free(b->p);
+  return kept;
+}
 /* A name written into a printf'd literal, `"\"%s\""`: a method name from
-   define_method or a Symbol passed to send may hold a quote or a backslash.
-   Each escaped text is kept for the compile, one per distinct name. */
+   define_method or a Symbol passed to send may hold a quote or a backslash. */
 const char *c_lit_text(const char *s) {
-  static char **kept;
-  static int nkept;
   if (!s) return s;
   const unsigned char *p = (const unsigned char *)s;
   while (*p && *p != '\\' && *p != '"' && *p >= 0x20 && *p < 0x7f) p++;
   if (!*p) return s;
-  Buf b; memset(&b, 0, sizeof b);
+  Buf b = {0};
   emit_c_escaped(&b, s);
-  for (int i = 0; i < nkept; i++)
-    if (!strcmp(kept[i], b.p)) { free(b.p); return kept[i]; }
-  kept = sp_xrealloc(kept, sizeof *kept * (size_t)(nkept + 1));
-  return kept[nkept++] = b.p;
+  return buf_keep(&b);
+}
+/* The same for a name inside the format of a sp_sprintf the program runs:
+   a `%` of the name (the method `%`, a name from define_method) is doubled,
+   or the run read arguments that are not there. */
+const char *c_fmt_text(const char *s) {
+  if (!s || !strchr(s, '%')) return c_lit_text(s);
+  Buf b = {0};
+  for (const char *p = s; *p; p++) {
+    if (*p == '%') buf_puts(&b, "%");
+    emit_c_escaped_n(&b, p, 1);
+  }
+  return buf_keep(&b);
 }
 /* Marker byte before string-literal data: 0xff is an immutable rodata literal
    (frozen? false, value semantics); `frozen` -- set from the node's `fzl` flag
@@ -8945,7 +8979,7 @@ void kw_names_add(char *list, size_t n, int *count, const char *inspected) {
 /* An identifier as a Symbol names one: a letter, `_` or a byte of a
    non-ASCII character first, then those or digits, and with `suffix` one
    trailing `?`, `!` or `=`. */
-static int sym_ident(const char *s, int suffix) {
+int sym_ident(const char *s, int suffix) {
   unsigned char ch = (unsigned char)*s;
   if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch >= 0x80)) return 0;
   for (s++; (ch = (unsigned char)*s) != 0; s++)
@@ -8985,6 +9019,8 @@ void kw_key_inspect_n(const char *kn, size_t len, int is_sym, char *out, size_t 
   int quote = !is_sym || strlen(kn) != len || !sym_name_plain(kn);
   o += (size_t)snprintf(out + o, n - o, "%s%s", is_sym ? ":" : "", quote ? "\"" : "");
   const unsigned char *end = (const unsigned char *)kn + len;
+  int unicode = !is_sym;
+  for (size_t i = 0; i < len && !unicode; i++) unicode = (unsigned char)kn[i] >= 0x80;
   for (const unsigned char *p = (const unsigned char *)kn; p < end && o < n; p++) {
     const char *esc = NULL; char hx[8];
     switch (*p) {
@@ -8999,14 +9035,23 @@ void kw_key_inspect_n(const char *kn, size_t len, int is_sym, char *out, size_t 
       case '\a': esc = "\\a"; break;
       case 0x1b: esc = "\\e"; break;
       case '#': esc = (p[1] == '{' || p[1] == '$' || p[1] == '@') ? "\\#" : NULL; break;
-      default:
-        if (*p < 0x20 || *p == 0x7f) { snprintf(hx, sizeof hx, "\\x%02X", *p); esc = hx; }
+      default:   /* (an all-ASCII Symbol is US-ASCII, a String or any other Symbol Unicode) */
+        if (*p < 0x20 || *p == 0x7f) { snprintf(hx, sizeof hx, unicode ? "\\u%04X" : "\\x%02X", *p); esc = hx; }
     }
     if (esc) o += (size_t)snprintf(out + o, n - o, "%s", esc);
     else out[o++] = (char)*p;
   }
   if (o < n) snprintf(out + o, n - o, "%s", quote ? "\"" : "");
   else out[n - 1] = 0;
+}
+
+/* ...appended to b, whatever its length */
+void buf_kw_key(Buf *b, const char *kn, size_t len, int is_sym) {
+  size_t n = len * 6 + 4;   /* (every byte escaped, `:`, the quotes, the NUL) */
+  char *t = sp_xmalloc(n);
+  kw_key_inspect_n(kn, len, is_sym, t, n);
+  buf_puts(b, t);
+  free(t);
 }
 
 static size_t pre_line_start(const Buf *pre) {

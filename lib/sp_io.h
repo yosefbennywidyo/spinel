@@ -528,6 +528,8 @@ void    sp_File_set_autoclose(sp_File *f, sp_bool on);
 const char *sp_File_inspect(sp_File *f);
 const char *sp_io_kind_name(sp_File *f);
 sp_File *sp_sock_accept(sp_File *f);
+sp_int sp_sock_sysaccept(sp_File *f);
+sp_RbVal sp_sock_sysaccept_answer(sp_File *f);
 sp_File *sp_sock_accept_nb(sp_File *f, sp_bool exc);
 sp_RbVal sp_sock_accept_answer(sp_File *srv, sp_File *conn);
 const char *sp_sock_read_nb(sp_File *f, sp_int len, sp_bool exc, sp_bool is_recv, sp_bool *eof);
@@ -607,15 +609,22 @@ void sp_sock_recvfrom_nb_require(sp_File *f);
 sp_RbVal sp_sock_recvfrom_nb(sp_File *f, sp_int len, sp_int flags, struct sp_String_s *out, sp_bool exc, sp_bool *wait);
 /* #recvmsg and #sendmsg, and their _nonblock forms (lib/sp_io.c) */
 void sp_sock_msg_require(sp_File *f, const char *m);
-sp_RbVal sp_sock_recvmsg(sp_File *f, sp_int maxdata, sp_int flags, sp_int maxctl,
+int sp_sock_own_family(sp_File *f);
+void sp_sock_cmsg_ids(int family, sp_RbVal level, sp_RbVal type, sp_int out[2]);
+void sp_sock_cmsg_set_hook(sp_RbVal hook);
+extern void *sp_sock_cmsg_proc;
+sp_RbVal sp_sock_cmsg_hook(const char *what, sp_RbVal v);
+sp_RbVal sp_sock_recvmsg(sp_File *f, sp_int maxdata, sp_int flags, sp_int maxctl, sp_bool rights,
                          sp_bool nonblock, sp_bool exc, sp_bool *wait);
-sp_int sp_sock_sendmsg(sp_File *f, const char *data, sp_int flags, const char *sa,
+sp_int sp_sock_sendmsg(sp_File *f, const char *data, sp_int flags, const char *sa, sp_PolyArray *ctls,
                        sp_bool nonblock, sp_bool exc, sp_bool *wait);
-sp_int sp_sock_optval(sp_RbVal v);
 sp_int sp_sock_level_arg(sp_RbVal v);
 sp_int sp_sock_shutdown_arg(sp_RbVal v);
 sp_int sp_sock_optname_arg(sp_int level, sp_RbVal v);
 sp_int sp_sock_setsockopt(sp_File *f, sp_int level, sp_int opt, sp_int value);
+sp_int sp_sock_setsockopt_poly(sp_File *f, sp_int level, sp_int opt, sp_RbVal v);
+sp_int sp_sock_setsockopt_option(sp_File *f, sp_RbVal v);
+const char *sp_sock_addr_arg(sp_RbVal v);
 sp_SockOpt *sp_sock_getsockopt(sp_File *f, sp_int level, sp_int opt);
 sp_int sp_sock_listen(sp_File *f, sp_int backlog);
 void sp_File_puts(sp_File *f, const char *s);

@@ -1293,7 +1293,11 @@ static void emit_ie_obj_splice(Compiler *c, int id, const NodeTable *nt, int rec
   cg_ie_leave(sv_ie);
   if (ie_frame >= 0) ie_nframes = ie_frame;
 
-  Repr ie_call_repr = repr_of(c, ie_fwd_boxed ? id : -1);
+  /* the call boxed for a forwarded block whose sites answer different kinds
+     (ie_fwd_boxed), or for a yield in its own block, takes this site's value
+     boxed, a nil block's as nil */
+  int ie_own_boxed = !nt_call_has_block_arg(nt, id) && !g_cg.self.ie_discard_value && g_cg.arm.ie_poly_node != id;
+  Repr ie_call_repr = repr_of(c, ie_fwd_boxed || ie_own_boxed ? id : -1);
   if (scalar_res && ie_call_repr.kind == RK_BOXED && body_ty != TY_POLY) {
     char tv[32]; snprintf(tv, sizeof tv, "_t%d", tres);
     if (res_oint) buf_printf(b, "%s(%s)", oint_box(body_ty), tv);
@@ -1794,23 +1798,36 @@ static int fd_obj_owns_method(Compiler *c, int id, TyKind rt, const char *name) 
          call_answers(c, -1, ty_object_class(rt), name, 0, &ml);
 }
 
+/* `x.itself`, freeze, dup or clone (is_self_copy) of an Integer or a Float
+   that may be nil, where the plan binds no method of the program's to the
+   call (another class's `itself` is no target): the call answers its
+   receiver's oint, nil included (node_is_oint), which the caller unwraps as
+   it needs. A yield is typed nil where this site's block answers nil: the
+   oint is of the call's own kind then. */
+static int emit_self_copy_oint(Compiler *c, int id, int recv, Buf *b) {
+  TyKind t = repr_as_ty(c, recv);
+  if (t == TY_NIL) t = repr_as_ty(c, id);
+  if (!oint_kind(t) || !repr_opt_producer(c, id)) return 0;
+  CallPlan kp = cplan_user(c, id);
+  if (kp.mi >= 0 || kp.dispatch != CP_NONE) return 0;
+  emit_oint_expr(c, recv, t, b);
+  return 1;
+}
+
 /* Stage-1 builtin-op rows (Range, Regexp, Array, Hash) plus oint self-copy /
    frozen?, empty array/hash literal freeze, and Hash[h] shallow copy. */
 static int emit_fd_stage1_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
                                const char *name, int recv, int argc, uint8_t fdm,
                                Repr rr, TyKind rt) {
-  /* an Integer or Float receiver that may be nil, where the plan binds no
-     method of the program's: freeze / dup / clone answer it, nil included
-     (the call's oint, node_is_oint), and frozen? is true of both */
-  if (argc == 0 && nt_ref(nt, id, "block") < 0 && oint_kind(rt) &&
-      repr_opt_producer(c, recv) && (fd_is_self_copy_op(fdm) || fdm == FDM_FROZEN_P)) {
-    CallPlan kp = cplan_user(c, id);
-    if (kp.mi < 0 && kp.dispatch == CP_NONE) {
-      if (fdm == FDM_FROZEN_P) {
+  if (argc == 0 && nt_ref(nt, id, "block") < 0) {
+    if (fd_is_self_copy_op(fdm) && emit_self_copy_oint(c, id, recv, b)) return 1;
+    /* frozen? is true of an Integer or a Float that may be nil, and of nil */
+    if (fdm == FDM_FROZEN_P && oint_kind(rt) && repr_opt_producer(c, recv)) {
+      CallPlan kp = cplan_user(c, id);
+      if (kp.mi < 0 && kp.dispatch == CP_NONE) {
         buf_puts(b, "((void)("); emit_oint_expr(c, recv, rt, b); buf_puts(b, "), 1)");
+        return 1;
       }
-      else emit_oint_expr(c, recv, rt, b);
-      return 1;
     }
   }
   if ((rt == TY_RANGE || rt == TY_FLOAT_RANGE || rt == TY_STR_RANGE || rt == TY_REGEX) &&
@@ -2603,7 +2620,7 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
         /* nil&.foo always returns nil, once the receiver has run (`f&.foo` with a method f that always answers
            nil still calls f) */
         TyKind ret = repr_as_ty(c, id);
-        const char *dv = default_value_from_compiler(c, ret);
+        const char *dv = repr_opt_producer(c, id) ? oint_nil(ret) : default_value_from_compiler(c, ret);
         if (lzsrc < 0 && subtree_has_side_effect(c, recv)) {
           buf_puts(b, "((void)(");
           emit_expr(c, recv, b);
@@ -3438,14 +3455,7 @@ int emit_call_object_override_arms(Compiler *c, int id, Buf *b, const NodeTable 
         nt_ref(nt, id, "block") < 0) {
       int ac0 = 0; call_args(nt, id, &ac0);
       TyKind irt0 = repr_as_ty(c, nt_ref(nt, id, "receiver"));
-      /* an Integer or Float receiver that may be nil, where the plan binds
-         no method of the program's to the call (another class's `itself`
-         is no target): the call answers its oint (node_is_oint), which the
-         caller unwraps as it needs */
-      if (ac0 == 0 && oint_kind(irt0) && repr_opt_producer(c, id)) {
-        CallPlan kp = cplan_user(c, id);
-        if (kp.mi < 0 && kp.dispatch == CP_NONE) { emit_oint_expr(c, nt_ref(nt, id, "receiver"), irt0, b); return 1; }
-      }
+      if (ac0 == 0 && emit_self_copy_oint(c, id, nt_ref(nt, id, "receiver"), b)) return 1;
       if (ac0 == 0 && (cplan_builtin_call(c, id) ||
           (!diag_user_defines(c, id, "itself") &&
            /* a generated READER of the name owns it, as in CRuby (#4190) */
@@ -3922,7 +3932,7 @@ if (!have && !comp_ty_value_obj(c, rt) && ivar_sub_declares(c, dcid, ivn))
    computed instance_variable_set may have put it (#8219) */
 if (!have && c->classes[dcid].computed_ivar_set && !comp_ty_value_obj(c, rt)) {
       buf_printf(b, "sp_bivar_defined_p((const void *)("); emit_expr(c, recv, b);
-      buf_printf(b, "), sp_sym_intern(\"%s\"))", ivn);
+      buf_printf(b, "), sp_sym_intern(\"%s\"))", c_lit_text(ivn));
       return 1;
     }
     buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_printf(b, "), %d)", have);
@@ -3956,7 +3966,7 @@ static void ivar_list_fill_impl(Compiler *c, int k, const char *obj, const char 
     const char *set = ranked ? NULL : ivar_set_test(c, k, ivc->ivars[ji], ex, tb, sizeof tb);
     if (ranked) buf_printf(b, "case %d:", jj);
     if (set) buf_printf(b, " if %s", set);
-    buf_printf(b, " sp_PolyArray_push(%s, sp_box_sym(sp_sym_intern(\"%s\")));", arr, ivc->ivars[ji]);
+    buf_printf(b, " sp_PolyArray_push(%s, sp_box_sym(sp_sym_intern(\"%s\")));", arr, c_lit_text(ivc->ivars[ji]));
     if (ranked) buf_puts(b, " break; ");
   }
   free(ord);
@@ -4085,7 +4095,7 @@ int emit_object_ivar_list(Compiler *c, int recv, int ivcid, Buf *b) {
     const char *set = any1 && !ranked ? ivar_set_test(c, ivcid, ivc->ivars[ji], ex, tb, sizeof tb) : NULL;
     if (ranked) buf_printf(b, "case %d: ", jj);
     if (set) buf_printf(b, "if %s ", set);
-    buf_printf(b, "sp_PolyArray_push(_t%d, sp_box_sym(sp_sym_intern(\"%s\"))); ", tia, ivc->ivars[ji]);
+    buf_printf(b, "sp_PolyArray_push(_t%d, sp_box_sym(sp_sym_intern(\"%s\"))); ", tia, c_lit_text(ivc->ivars[ji]));
     if (ranked) buf_puts(b, "break; ");
   }
   free(ord);
@@ -4474,7 +4484,7 @@ int emit_object_ivar_call(Compiler *c, int id, const char *name, int recv, TyKin
         buf_printf(b, "sp_RbVal %s = ", val); emit_boxed(c, argv[1], b);
         buf_printf(b, "; SP_GC_ROOT_RBVAL(%s); ", val);
         emit_ivar_set_id(c, id, b);
-        buf_printf(b, "sp_bivar_set(_t%d, sp_sym_intern(\"%s\"), %s); ", tr, sym, val);
+        buf_printf(b, "sp_bivar_set(_t%d, sp_sym_intern(\"%s\"), %s); ", tr, c_lit_text(sym), val);
         if (rp.kind == RK_BOXED || rp.kind == RK_NONE) buf_puts(b, val);
         else if (oint_kind(rp.as_ty)) { oint_open(c, id, rp.as_ty, b); buf_printf(b, "%s(%s)", oint_unbox(rp.as_ty), val); oint_close(c, id, b); }
         else emit_unbox_text(c, rp.as_ty, val, b);
@@ -4494,7 +4504,7 @@ if (recv >= 0 && !is_val && c->classes[cid].computed_ivar_set) {
       char pv[24], ivn[24]; snprintf(pv, sizeof pv, "_t%d", tg); snprintf(ivn, sizeof ivn, "_ivg%d", tg);
       buf_printf(b, "({ sp_%s *%s = ", c->classes[cid].c_name, pv); emit_expr(c, recv, b);
       buf_printf(b, "; sp_RbVal %s = sp_bivar_get(", ivn); emit_boxed_text(c, ty_object(cid), pv, b);
-      buf_printf(b, ", sp_sym_intern(\"%s\")); ", sym);
+      buf_printf(b, ", sp_sym_intern(\"%s\")); ", c_lit_text(sym));
       emit_ivar_reflect_answer(c, id, ivn, b);
       return 1;
     }

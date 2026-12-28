@@ -179,10 +179,6 @@ static int format_untyped_array(Compiler *c, int a0n) {
   return lit;
 }
 
-/* Is a value of type at converted only by the to_ary made of its class's method_missing (desugar_missing_to_ary)? */
-static int format_made_to_ary(Compiler *c, TyKind at) {
-  return ty_is_object(at) && cplan_made_to_ary(c, call_target(c, -1, ty_object_class(at), "to_ary", 0, NULL));
-}
 static void emit_format_list(Compiler *c, int arg, TyKind at, Buf *b) {
   if (at == TY_POLY_ARRAY) { emit_expr(c, arg, b); return; }
   if (array_kind(at)) {
@@ -193,7 +189,7 @@ static void emit_format_list(Compiler *c, int arg, TyKind at, Buf *b) {
     buf_printf(b, "), %s)", kind);
     return;
   }
-  if (format_made_to_ary(c, at)) {   /* (spread where the hooks give an Array, one argument where they give nil) */
+  if (cplan_type_made_to_ary(c, at)) {   /* (spread where the hooks give an Array, one argument where they give nil) */
     buf_puts(b, "sp_format_args(sp_poly_ary_operand_strict("); emit_boxed(c, arg, b); buf_puts(b, "))");
     return;
   }
@@ -262,7 +258,7 @@ static int emit_string_percent(Compiler *c, int id, int recv, int arg, TyKind at
      object of a class of the program's that is no Array and has no to_ary
      is one argument, whose %s is its to_s, as CRuby formats it boxed. */
   int plain_obj = ty_is_object(at) && class_builtin_parent(c, ty_object_class(at)) == -116 &&
-                  (cplan_implied_target(c, id, arg, ty_object_class(at), "to_ary", 0, NULL) < 0 || format_made_to_ary(c, at));
+                  (cplan_implied_target(c, id, arg, ty_object_class(at), "to_ary", 0, NULL) < 0 || cplan_type_made_to_ary(c, at));
   if (!(at == TY_POLY_ARRAY || array_kind(at) || at == TY_POLY || plain_obj ||
         (at == TY_UNKNOWN && format_untyped_array(c, arg)) ||
         at == TY_INT || at == TY_FLOAT || at == TY_STRING || at == TY_SYMBOL ||
@@ -1775,9 +1771,7 @@ static int emit_string_slice_poly(Compiler *c, const BopCtx *x, int arg, int two
    expression for `yield` one-for-one, so its freshness is the question's
    answer too, not a reason to decline outright the way every OTHER name
    in this file's dispatch treats a yield receiver (falling through to the
-   unresolved-call gate). The lookup mirrors sp_yield_site_type's own
-   (codegen_util.c): the current block's (g_block_id) own tail expression,
-   across any level of yield-forwarding (`wrap { yield }`). */
+   unresolved-call gate). yield_answering_block finds that block. */
 int str_fresh_value(Compiler *c, int n) {
   const NodeTable *nt = c->nt;
   switch (vp_one(nt, n, VPS_NONE | VP_PARENS_ONLY, &n)) {
@@ -1787,17 +1781,13 @@ int str_fresh_value(Compiler *c, int n) {
   }
   if (nt_kind(nt, n) == NK_InterpolatedStringNode) return 1;
   if (nt_kind(nt, n) == NK_YieldNode) {
-    int bbody = g_cg.yield.block_id >= 0 ? nt_ref(nt, g_cg.yield.block_id, "body") : -1;
-    int bn = 0;
-    const int *bb = bbody >= 0 ? nt_arr(nt, bbody, "body", &bn) : NULL;
-    if (bn <= 0 || !bb) return 0;
+    TyKind next; int carried;
+    int blk = yield_answering_block(c, &next, &carried);
+    int body = blk >= 0 ? nt_ref(nt, blk, "body") : -1, bn = 0;
+    const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
+    /* (a `next v` answers v, whatever the tail is) */
+    if (bn <= 0 || next != TY_UNKNOWN) return 0;
     int tail = bb[bn - 1];
-    for (int k = 1; nt_kind(nt, tail) == NK_YieldNode && yield_block_out(k) >= 0; k++) {
-      int fbody = nt_ref(nt, yield_block_out(k), "body");
-      int fn = 0; const int *fb = fbody >= 0 ? nt_arr(nt, fbody, "body", &fn) : NULL;
-      if (fn <= 0 || !fb) return 0;
-      tail = fb[fn - 1];
-    }
     return nt_kind(nt, tail) == NK_YieldNode ? 0 : str_fresh_value(c, tail);
   }
   if (nt_kind(nt, n) != NK_CallNode || nt_ref(nt, n, "block") >= 0 || repr_as_ty(c, n) != TY_STRING) return 0;
