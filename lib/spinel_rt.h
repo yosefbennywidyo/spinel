@@ -571,6 +571,7 @@ int sp_process_open_redirect_array(sp_RbVal v, int slot, int *owned);   /* lib/s
 int sp_process_open_redirect_flags(const char *path, int flags, int perm, int slot, int *owned);
 void sp_system_env_check(sp_RbVal env);   /* raises as system would, before argv is built */
 int sp_system_prog_env_args(sp_RbVal env, const char *prog, int argc, const char *const *argv);   /* lib/sp_process.c: prog NULL unless system([program, argv0], ...); env nil for none */
+void sp_command_ask(void);   /* lib/sp_system.c: before system's argv is made or a spawn's redirections are opened */
 void sp_process_exec(sp_RbVal cmd, sp_RbVal args, sp_RbVal opts);   /* lib/sp_process.c: Kernel#exec, with spawn's options */
 int sp_process_open_redirect(const char *path, int slot, int *owned);
 void sp_process_fd_past_check(sp_RbVal v, int *owned, const char *beyond);   /* lib/sp_poly_cold.c: as below, with the ArgumentError message of the position */
@@ -4844,6 +4845,8 @@ void sp_poly_hash_pair(sp_RbVal v, sp_int i, sp_RbVal *k, sp_RbVal *out);
 /* sp_int_flt_cmp, an Integer against a Float compared exactly (#7505), is in
    sp_range.h, where the Range helpers of lib/sp_cold.c read it too. */
 sp_bool sp_poly_eq_slow(sp_RbVal a, sp_RbVal b);
+/* Array's or Hash's own ==, the super of a subclass's (lib/sp_open_eq.c) */
+sp_bool sp_open_own_eq(sp_RbVal a, sp_RbVal b);
 /* Two plain Integers are what a boxed comparison actually holds, and no
    arm of the body below can match either tag -- a user `==` needs a user
    object receiver, and every tower arm needs its own kind -- so answer
@@ -4871,6 +4874,11 @@ static SP_INLINE sp_bool sp_poly_eq(sp_RbVal a, sp_RbVal b) {
    include?, index and delete find it (#3650). */
 static SP_INLINE sp_bool sp_poly_rb_equal(sp_RbVal a, sp_RbVal b) {
   if (a.tag == SP_TAG_OBJ && b.tag == SP_TAG_OBJ && a.cls_id == b.cls_id && a.v.p && a.v.p == b.v.p)
+    return TRUE;
+  /* a class is one object per name: the same class matches itself before
+     its own class method `==` runs, as CRuby's rb_equal does */
+  if (a.tag == SP_TAG_CLASS && b.tag == SP_TAG_CLASS &&
+      sp_class_eq(sp_unbox_class(a), sp_unbox_class(b)))
     return TRUE;
   if (a.tag == SP_TAG_FLT && b.tag == SP_TAG_FLT && a.v.f != a.v.f && b.v.f != b.v.f)
     return memcmp(&a.v.f, &b.v.f, sizeof a.v.f) == 0;
@@ -5435,6 +5443,10 @@ SP_TLS const char *sp_pending_exc_name;
 SP_COLD void sp_exc_stage_name(const char *nm);
 SP_COLD void sp_exc_stage_name_str(const char *nm);
 SP_COLD void sp_exc_stage_val(sp_RbVal v);
+/* The miss of a constant lookup by a run-time name: lib/sp_poly_cold.c */
+sp_bool sp_const_name_plain_p(const char *name);
+SP_COLD void sp_ivar_not_defined(sp_sym k, sp_RbVal recv);   /* remove_instance_variable's */
+SP_COLD void sp_const_name_miss(const char *name, sp_RbVal in, int kind, int def, sp_RbVal (*class_of)(const char *));
 /* frozen-Hash raise carrying the receiver (identity-preserving) (#3119), and
    naming it as CRuby's message does: "can't modify frozen Hash: {k: 1}" */
 SP_COLD void sp_raise_frozen_obj(sp_RbVal v, const char *what);
@@ -9236,6 +9248,14 @@ static sp_sym sp_sym_intern_n(const char *s, size_t n);
 static SP_UNUSED SP_NOINLINE void sp_PolyArray_push_names(sp_PolyArray *a, const char *s, int n) {
   for (; n > 0; n--, s += strlen(s) + 1) sp_PolyArray_push(a, sp_box_sym(sp_sym_intern(s)));
 }
+/* The Symbols of the n names of t onto a, each where one of its cells holds the version it is listed for, read at each
+   call (a cell changes as the program defines methods), or always where it has none. */
+struct sp_flagged_name { const char *name; const sp_int *cell; int val; const sp_int *cell2; int val2; };
+static SP_UNUSED SP_NOINLINE void sp_PolyArray_push_flagged(sp_PolyArray *a, const struct sp_flagged_name *t, int n) {
+  for (; n > 0; n--, t++)
+    if (!t->cell || *t->cell == t->val || (t->cell2 && *t->cell2 == t->val2))
+      sp_PolyArray_push(a, sp_box_sym(sp_sym_intern(t->name)));
+}
 /* An end or a member of a String Range as a value: the String, or in a
    Range of Symbols (sym) the Symbol of that name; nil for an absent end. */
 sp_sym sp_thread_local_key_bytes(const char *key);
@@ -9796,10 +9816,16 @@ static SP_O0_INLINE sp_bool sp_poly_range_walks(sp_RbVal v) {
   return !r->nobeg && r->step == 0 && (!r->fe || r->noend);
 }
 sp_RbVal sp_dir_each_enumerator(sp_Dir *dir);
+/* An endless Integer Range in a box lists no items: it is walked as its each is, until the block leaves */
+static SP_O0_INLINE sp_bool sp_poly_range_endless(sp_RbVal v) {
+  return sp_poly_range_walks(v) && ((sp_Range *)v.v.p)->noend;
+}
+sp_RbVal sp_poly_range_walker(sp_RbVal v);
 /* The walker of a generator or endless Enumerator; nil for anything else
    (the boxed select's walk, whose other receivers it renders as an Array) */
 static SP_O0_INLINE SP_UNUSED sp_RbVal sp_enum_walker_of(sp_RbVal v) {
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_ENUMERATOR && v.v.p) return sp_enum_walker_boxed(v);
+  if (sp_poly_range_endless(v)) return sp_poly_range_walker(v);
   return sp_box_nil();
 }
 /* sp_poly_iter_subject, but a generator or endless Enumerator as its walker
@@ -9810,6 +9836,7 @@ static SP_O0_INLINE SP_UNUSED sp_RbVal sp_poly_iter_subject_w(sp_RbVal v) {
     sp_RbVal w = sp_enum_walker_boxed(v);
     if (w.tag != SP_TAG_NIL) return w;
   }
+  if (sp_poly_range_endless(v)) return sp_poly_range_walker(v);
   return sp_poly_iter_subject(v);
 }
 sp_RbVal sp_srange_endless_walker(sp_RbVal box);
@@ -10156,7 +10183,7 @@ sp_RbVal sp_poly_index_poly(sp_RbVal recv, sp_RbVal idx);
 /* A dig into an Array always converts its key as an Integer index, even
    when the Array and key reached this step through boxed containers. */
 int sp_poly_struct_member(sp_RbVal recv, sp_RbVal idx, int dig, sp_RbVal *out);
-void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig);
+void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig, sp_RbVal recv);
 sp_RbVal sp_struct_key_off(sp_RbVal key);
 static SP_O0_INLINE sp_RbVal sp_poly_dig_index(sp_RbVal recv, sp_RbVal key) { recv = sp_arr_res(recv);
   if (recv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(recv.cls_id)) {
@@ -10642,7 +10669,7 @@ SP_UNUSED static SP_O0_INLINE sp_String *sp_String_dup_h(sp_String *src, int clo
 }
 /* remove_instance_variable of a name in a program object's table (#8219):
    its value, or CRuby's NameError when the table holds no such name */
-SP_UNUSED static SP_O0_INLINE sp_RbVal sp_bivar_remove_obj(const void *obj, sp_sym k) {
+SP_UNUSED static SP_O0_INLINE sp_RbVal sp_bivar_remove_obj(const void *obj, sp_sym k, sp_RbVal recv) {
   sp_RbVal v = sp_box_nil();
   SP_GC_ROOT_RBVAL(v);
   sp_ivtbl_tables_lock();
@@ -10652,14 +10679,14 @@ SP_UNUSED static SP_O0_INLINE sp_RbVal sp_bivar_remove_obj(const void *obj, sp_s
   if (has) { v = t->vals[idx]; sp_SymPolyHash_delete(t, k); sp_SymPolyHash_delete(t, sp_bivar_marker_of(k)); }
   sp_ivtbl_tables_unlock();
   /* (raised with the lock released) */
-  if (!has) sp_raise_cls("NameError", sp_sprintf("instance variable %s not defined", sp_sym_to_s(k)));
+  if (!has) sp_ivar_not_defined(k, recv);
   return v;
 }
 /* remove_instance_variable of a name on a builtin value: the frozen check,
    then the removed value or NameError (sp_bivar_remove_obj) */
 SP_UNUSED static SP_O0_INLINE sp_RbVal sp_bivar_remove(sp_RbVal o, sp_sym k) {
   sp_bivar_frozen_check(o);
-  return sp_bivar_remove_obj(sp_bivar_key(o), k);
+  return sp_bivar_remove_obj(sp_bivar_key(o), k, o);
 }
 /* Exception#exception(msg)'s copy (sp_exc_exception), through
    sp_exc_bivar_copy_fn once the program can write a builtin value's ivar */
@@ -11169,8 +11196,9 @@ static inline int sp_ivar_sort(int *ix, sp_ivrank *rk, int n) {
 }
 /* Builtin values have no ivar slots, but reflection still validates a
    dynamic name before answering nil/false or raising for a frozen set. */
-static SP_O0_INLINE const char *sp_ivar_name_check(sp_RbVal value) {
+static SP_O0_INLINE const char *sp_ivar_name_check(sp_RbVal value, sp_RbVal recv) {
   SP_GC_ROOT_RBVAL(value);
+  SP_GC_ROOT_RBVAL(recv);
   const char *name = sp_poly_to_name(value);
   SP_GC_ROOT_STR(name);
   if (!sp_str_valid_encoding(name))
@@ -11178,6 +11206,7 @@ static SP_O0_INLINE const char *sp_ivar_name_check(sp_RbVal value) {
   if (name[0] != '@' || !sp_sym_plain_name_p(name + 1, FALSE) || sp_str_byte_len(name) != strlen(name)) {
     /* NameError#name is the name as passed, a Symbol or a String */
     const char *msg = sp_sprintf("'%s' is not allowed as an instance variable name", name);
+    sp_exc_stage_recv(recv);
     if (value.tag == SP_TAG_SYM) sp_exc_stage_name(name);
     else sp_exc_stage_name_str(name);
     sp_raise_cls("NameError", msg);
@@ -11191,15 +11220,17 @@ static inline sp_sym sp_ivar_str_sym(const char *name) {
   sp_ivar_str_name = s + 1;
   return s;
 }
-/* The same check for a name already a Symbol: one that has passed is kept, as a Symbol's name never changes */
-static inline void sp_ivar_sym_check(sp_sym s) {
-  static sp_sym passed[64];   /* s + 1; 0 is empty */
-  unsigned at = (unsigned)s & 63u;
-  if (s >= 0 && passed[at] == s + 1) return;   /* (-1: no name) */
+/* The same check for a name already a Symbol: one that has passed is kept, as a Symbol's name never changes.
+   The receiver is boxed by the caller only where the check is made */
+static sp_sym sp_ivar_sym_ok[64];   /* s + 1; 0 is empty */
+static inline int sp_ivar_sym_passed(sp_sym s) {
+  return s >= 0 && sp_ivar_sym_ok[(unsigned)s & 63u] == s + 1;   /* (-1: no name) */
+}
+static inline void sp_ivar_sym_check(sp_sym s, sp_RbVal recv) {
   int str = sp_ivar_str_name == s + 1;
   sp_ivar_str_name = 0;
-  sp_ivar_name_check(str ? sp_box_str_new(sp_sym_to_s(s)) : sp_box_sym(s));
-  passed[at] = s + 1;
+  sp_ivar_name_check(str ? sp_box_str_new(sp_sym_to_s(s)) : sp_box_sym(s), recv);
+  sp_ivar_sym_ok[(unsigned)s & 63u] = s + 1;
 }
 /* class_variable_get / _defined? of a computed name: CRuby's TypeError and
    NameError for one that is none */

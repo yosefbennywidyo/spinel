@@ -1100,6 +1100,9 @@ ssize_t sp_net_recvmsg_now(int fd, char *buf, size_t cap, int flags, void *ctl, 
    Linux installs a set of its own, to be closed too; elsewhere a peeked
    message holds no descriptors of this process, only the sender's bytes. */
 void sp_net_close_rights(void *ctl, size_t ctllen, int peek) {
+#ifndef SCM_RIGHTS   /* lwIP passes no descriptors: there are none to close */
+    (void)ctl; (void)ctllen; (void)peek;
+#else
 #ifndef __linux__
     if (peek) return;
 #else
@@ -1121,6 +1124,7 @@ void sp_net_close_rights(void *ctl, size_t ctllen, int peek) {
             if (rfd >= 0) close(rfd);
         }
     }
+#endif
 }
 /* The control message after *at (the first for NULL) of the ctllen bytes at
    ctl: 0 when there is none, or a malformed one of no length. Its data is
@@ -1375,6 +1379,7 @@ static void sp_net_hostent_run(void *p) {
    the answer it would leave behind is freed. */
 static int sp_net_hostent_lookup(struct sp_net_hostent_job *j) {
 #if defined(SP_THREADS) && !defined(_WIN32)
+    sp_offload_ask();
     sp_fiber_defer_inject();
     sp_offload_call(sp_net_hostent_run, j);
     sp_fiber_undefer_inject();
@@ -1531,6 +1536,7 @@ static void sp_net_connect_gave_up(const struct addrinfo *ai) {
 static int sp_net_connect_until(int fd, const struct sockaddr *sa, socklen_t len, double deadline);
 
 static int sp_net_connect_impl(const char *host, int port, int has_timeout, double timeout_s) {
+    SP_STACK_ASK(6144);
     sp_net_connect_failed_len = 0;
     if (has_timeout) sp_net_connect_timed_out = 0;
 

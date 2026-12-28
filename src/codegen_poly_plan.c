@@ -971,17 +971,17 @@ static void emit_poly_native_arm_n(Compiler *c, int id, const char *name, const 
   const int *argv = U->argv, *atmp = U->atmp;
   const TyKind *atmp_ty = U->atmp_ty;
   /* a lone splat goes whole to a binding that is all :rest, and one beside
-     other arguments in the array of them all */
-  if (has_splat_arg && kwh < 0 && c->classes[k].instantiated) {
+     other arguments in the array of them all (stk: the splat's list with the keywords' Hash after it) */
+  if (has_splat_arg && cplan_native_splat_listed(c->nt, argv, pos_argc, kwh) && c->classes[k].instantiated) {
     const NativeMethod *rm = cplan_native_all_rest(c, nk, name);
     Buf cb, all; memset(&cb, 0, sizeof cb); memset(&all, 0, sizeof all);
     int sp = stk >= 0 ? stk : atmp[0];
-    if (argc > 1) {
+    if (pos_argc > 1) {
       sp = ++g_tmp;
       emit_root_new(&all, "sp_PolyArray", sp, " ");
-      for (int a = 0; a < argc; a++) {
+      for (int a = 0; a < pos_argc; a++) {
         if (nt_kind(c->nt, argv[a]) == NK_SplatNode) {
-          buf_printf(&all, "sp_PolyArray_append_all(_t%d, _t%d); ", sp, atmp[a]);
+          buf_printf(&all, "sp_PolyArray_append_all(_t%d, _t%d); ", sp, kwh >= 0 ? stk : atmp[a]);
           continue;
         }
         char tn[32]; snprintf(tn, sizeof tn, "_t%d", atmp[a]);
@@ -992,7 +992,11 @@ static void emit_poly_native_arm_n(Compiler *c, int id, const char *name, const 
       }
     }
     if (!rm) {   /* bindings of fixed counts: one is chosen by the length (`io.gets(*args)`) */
-      if (emit_poly_native_splat_arm(c, k, nk, name, tv, sp, tr, ret, plan_slot_oint(c, id, ret), is_setter_val, &cb)) {
+      char kws[40];
+      if (kwall >= 0) snprintf(kws, sizeof kws, "(_t%d->len > 0)", kwall);
+      else snprintf(kws, sizeof kws, "1");
+      if (emit_poly_native_splat_arm(c, k, nk, name, tv, sp, tr, ret, plan_slot_oint(c, id, ret), is_setter_val,
+                                     kwh >= 0 ? kws : NULL, &cb)) {
         buf_printf(b, " case %d: {%s%s break; }", k, all.p ? all.p : "", cb.p);
         if (g_plan_check) pa_observe(PA_NATIVE, k, -1, TY_UNKNOWN, PC_SAME);
       }
@@ -3152,8 +3156,8 @@ void poly_specials_n(Compiler *c, int id, const char *name, int argc, const int 
     if (nk >= 0) {
       /* a splat goes to a binding that is all :rest, or to the one of its count, as the plan's arm and
          its emission take it (`io.print(*parts)`, `io.gets(*args)` on a boxed StringIO) */
-      if (has_splat_arg) ncand += kwh < 0 && c->classes[k].instantiated &&
-                                  (cplan_native_all_rest(c, nk, name) || emit_poly_native_splat_arm(c, k, nk, name, 0, 0, 0, TY_POLY, 0, 0, NULL));
+      if (has_splat_arg) ncand += cplan_native_splat_listed(nt, argv, pos_argc, kwh) && c->classes[k].instantiated &&
+                                  (cplan_native_all_rest(c, nk, name) || emit_poly_native_splat_arm(c, k, nk, name, 0, 0, 0, TY_POLY, 0, 0, NULL, NULL));
       else if (c->classes[k].instantiated) {
         for (int n = kw_pos ? pos_argc : argc; n <= argc; n++) {
           int nmi = comp_native_method_find(c, nk, name, n, 0);
@@ -3594,9 +3598,13 @@ void emit_poly_prearms_n(Compiler *c, int id, const char *name, const PolySpecia
      its argument must be a String: another class is CRuby's TypeError,
      and a boxed one is checked at run time. */
   if (is_include) if (g_plan_check) pa_observe(PA_BUILTIN, PA_KEY_BUILTIN + PB_INCLUDE, -1, TY_UNKNOWN, PC_SAME);
+  /* (a reopened String's own is a class arm of the switch) */
+  int inc_str_own = is_include && core_reopen_answers(c, id, CORE_STRING, name);
   if (is_include && pop != PRN_INCLUDE_P) {
-    buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
-    buf_printf(b, ") sp_raise_poly_nomethod(\"%s\", _t%d);\nelse ", name, tv);
+    if (!inc_str_own) {
+      buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
+      buf_printf(b, ") sp_raise_poly_nomethod(\"%s\", _t%d);\nelse ", name, tv);
+    }
     /* key? and has_key? are Hash methods: an Array or a Range raises
        NoMethodError, where the include? arms below returned its membership */
     /* (each family's guard stands apart: a reopened Array's key? leaves a
@@ -3621,6 +3629,7 @@ void emit_poly_prearms_n(Compiler *c, int id, const char *name, const PolySpecia
   }
   /* (a String narrowed out of a boxed slot is held as that box: the boxed
      arm below reads it) */
+  else if (inc_str_own) { }
   else if (is_include && repr_as_ty(c, argv[0]) == TY_STRING && atmp_ty[0] != TY_POLY)
     { buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
       buf_printf(b, ") { _t%d = %ssp_str_include(sp_poly_recv_s(_t%d, \"include?\"), %s)%s; }\nelse ",

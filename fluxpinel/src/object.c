@@ -927,6 +927,11 @@ static void fx_kernel_const_names(const FxClass *k, sp_PolyArray *a) {
 
 static FxClass *fx_class_by_id(sp_int cls_id) {
   if (cls_id >= FX_CLS_BASE && cls_id < FX_CLS_BASE + L.nclasses) return L.classes[cls_id - FX_CLS_BASE];
+  /* a singleton class that the kernel answered: that of the class here */
+  if (sp_sclass_id_p(cls_id)) {
+    FxClass *base = fx_class_by_id(sp_sclass_base_id(cls_id));
+    return base ? fx_meta_of(base) : NULL;
+  }
   int i = -100 - (int)cls_id;
   if (i >= 0 && i < FX_NBUILTIN_CLASSES) return fx_builtin(fx_builtin_class_names[i]);
   /* a class that only the runtime names, or a class of the kernel (host.c) */
@@ -2204,7 +2209,17 @@ static void fx_autoloaded_add(const char *path) {
   fx_autoloaded[fx_nautoloaded++] = strdup(path);
 }
 
+static void fx_loading_clear_copies(const FxLoading *p) {
+  if (!p->copied) return;
+  for (int i = 0; i < L.nclasses; i++) {
+    FxClass *cls = L.classes[i];
+    for (int j = 0; j < cls->nconsts; j++)
+      if (cls->consts[j].loading == p) cls->consts[j].loading = NULL;
+  }
+}
+
 static void fx_loading_end(FxLoading *p) {
+  fx_loading_clear_copies(p);
   FxLoading **at = &fx_loadings;
   while (*at != p) at = &(*at)->next;
   *at = p->next;
@@ -3167,7 +3182,8 @@ static sp_RbVal fx_ivar_holder(sp_RbVal self) {
   }
   sp_RbVal holder = fx_new_object(fx_builtin("Object"));
   SP_GC_ROOT_RBVAL(holder);
-  sp_PolyArray_push(fx_class_ivars, self);
+  /* (by the class found, which a singleton class of the kernel has another id than) */
+  sp_PolyArray_push(fx_class_ivars, exc ? self : fx_class_box(c));
   sp_PolyArray_push(fx_class_ivars, holder);
   return holder;
 }
@@ -3430,7 +3446,7 @@ static sp_RbVal fx_ivar_remove(sp_RbVal self, sp_RbVal namev) {
   if (fx_ivar_in_map(self, h)) {
     if (!sp_bivar_defined(self, sp_sym_intern(name)))
       fx_bad_name(self, namev, name, sp_sprintf("instance variable %s not defined", name));
-    return sp_bivar_remove_obj(sp_bivar_key(self), sp_sym_intern(name));
+    return sp_bivar_remove_obj(sp_bivar_key(self), sp_sym_intern(name), self);
   }
   int slot = o ? fx_ivar_slot(fx_class_by_id(o->cls_id), sp_sym_intern(name), 0) : -1;
   if (slot < 0 || !o->iv || slot >= o->iv->len || fx_ivar_gone(o->iv->data[slot])) {
@@ -5270,12 +5286,14 @@ static void fx_copy_added(sp_RbVal dv, const FxMethodTable *t) {
   }
 }
 
-/* The path of a pending autoload is freed with its entry, so that of the copy is its own. */
+/* The path of a pending autoload is freed with its entry, so that of the copy
+   is its own. A copy made while the file runs shares its loading state until
+   the file ends (fx_loading_end). */
 static void fx_copy_autoloads(FxClass *d) {
   for (int i = 0; i < d->nconsts; i++) {
     if (!d->consts[i].autoload) continue;
     d->consts[i].autoload = strdup(d->consts[i].autoload);
-    d->consts[i].loading = 0;
+    if (d->consts[i].loading) d->consts[i].loading->copied = 1;
   }
 }
 

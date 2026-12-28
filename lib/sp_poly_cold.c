@@ -6542,7 +6542,7 @@ sp_RbVal sp_poly_arr_get_hash_cold(sp_RbVal a, sp_int i) {
    an Integer offset (a Float truncated; nil, true, an Array... are the
    TypeError). A miss is NameError / IndexError for #[], nil for #dig. Answers
    0 when `recv` is no Struct (its #to_h is no member table). */
-void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig);
+void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig, sp_RbVal recv);
 int sp_poly_struct_member(sp_RbVal recv, sp_RbVal idx, int dig, sp_RbVal *out) {
   if (!(recv.tag == SP_TAG_OBJ && recv.cls_id >= 0 && recv.v.p && sp_obj_to_h_fn)) return 0;
   /* a Data has members but no [] */
@@ -6562,9 +6562,73 @@ int sp_poly_struct_member(sp_RbVal recv, sp_RbVal idx, int dig, sp_RbVal *out) {
     sp_int n = sh->len, k = idx.v.i < 0 ? n + idx.v.i : idx.v.i;
     if (k >= 0 && k < n) { *out = sp_SymPolyHash_get(sh, sh->order[SP_HPOS(sh, k)]); return 1; }
   }
-  sp_struct_key_miss(idx, sh->len, dig);
+  sp_struct_key_miss(idx, sh->len, dig, recv);
   *out = sp_box_nil();
   return 1;
+}
+
+/* Is the whole of name one constant's name (`NAME`; not a path, `A b` or `name`)? */
+sp_bool sp_const_name_plain_p(const char *name) {
+  return sp_const_initial_p(name) && sp_sym_plain_name_p(name, FALSE) && sp_str_byte_len(name) == strlen(name);
+}
+static void sp_const_wrong_name(const char *name, sp_RbVal in, int kind) {
+  const char *msg = sp_sprintf("wrong constant name %s", name);
+  sp_exc_stage_recv(in);
+  if (kind == 1) sp_exc_stage_name(name);
+  else if (kind == 2) sp_exc_stage_name_str(name);
+  sp_raise_cls("NameError", msg);
+}
+/* const_get's NameError for a name known only at run time that the class or module `in` does not have, as CRuby's:
+   its #receiver is the class the lookup stopped in, which the message names unless it is Object. `kind` is what the
+   name was given as, 1 a Symbol, 2 a String, 0 not known. A path (`A::B::NOPE`) goes down the classes class_of knows
+   by their names, the first from Object too; a segment it does not know leaves the path named as it was written.
+   With `def` (const_defined?) only a name no constant can have raises. */
+SP_COLD void sp_const_name_miss(const char *name, sp_RbVal in, int kind, int def, sp_RbVal (*class_of)(const char *)) {
+  SP_GC_ROOT_STR(name);
+  SP_GC_ROOT_RBVAL(in);
+  sp_RbVal scope = in;
+  SP_GC_ROOT_RBVAL(scope);
+  const char *seg = name;
+  SP_GC_ROOT_STR(seg);
+  if (kind != 1 && strstr(name, "::")) {
+    size_t n = strlen(name), at = 0;
+    if (!strcmp(name + n - 2, "::")) sp_const_wrong_name(name, in, kind);
+    /* (`::A` is read from Object. On Object the caller has taken the `::` off (sp_const_path_top), and one still
+       there is a Symbol's or has a name missing) */
+    if (!strncmp(name, "::", 2)) {
+      if (name[2] == ':' || !strcmp(sp_class_val_display(in), "Object")) sp_const_wrong_name(name, in, kind);
+      at = 2;
+      scope = in = sp_box_class_name(SPL("Object"));
+    }
+    for (;;) {
+      const char *e = strstr(name + at, "::");
+      seg = sp_str_byteslice(name, (sp_int)at, (sp_int)((e ? (size_t)(e - name) : n) - at));
+      if (!sp_const_name_plain_p(seg)) sp_const_wrong_name(seg, scope, 2);
+      if (!e) break;
+      const char *sn = sp_class_val_display(scope);
+      SP_GC_ROOT_STR(sn);
+      sp_RbVal k = !strcmp(sn, "Object") ? sp_box_nil() : class_of(sp_sprintf("%s::%s", sn, seg));
+      if (k.tag == SP_TAG_NIL && (at == 0 || !strcmp(sn, "Object"))) k = class_of(seg);
+      if (k.tag == SP_TAG_NIL) {
+        if (def) return;
+        const char *msg = sp_sprintf("uninitialized constant %s", name);
+        sp_exc_stage_recv(in);
+        sp_exc_stage_name(strrchr(name, ':') + 1);
+        sp_raise_cls("NameError", msg);
+      }
+      scope = k;
+      at = (size_t)(e - name) + 2;
+    }
+  }
+  else if (!sp_const_name_plain_p(name)) sp_const_wrong_name(name, in, kind);
+  if (def) return;
+  const char *sn = sp_class_val_display(scope);
+  SP_GC_ROOT_STR(sn);
+  const char *msg = strcmp(sn, "Object") ? sp_sprintf("uninitialized constant %s::%s", sn, seg)
+                                         : sp_sprintf("uninitialized constant %s", seg);
+  sp_exc_stage_recv(scope);
+  sp_exc_stage_name(seg);
+  sp_raise_cls("NameError", msg);
 }
 
 /* A Struct key that names no member as an offset: a Float cut to its Integer, any other value but nil, a Symbol, a
@@ -6580,13 +6644,18 @@ sp_RbVal sp_struct_key_off(sp_RbVal key) {
    matched (`key` as written, a Float already cut to its Integer): raises
    as #[] / #[]= do; for #dig (`dig`) only a key that is no name and no
    Integer raises, and a miss returns for its nil. */
-void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig) {
+void sp_struct_key_miss(sp_RbVal key, sp_int nmembers, int dig, sp_RbVal recv) {
   if (key.tag == SP_TAG_NIL) sp_raise_nil_to_int(0);
   if (key.tag == SP_TAG_BIGINT) sp_raise_cls("RangeError", "bignum too big to convert into 'long'");
   if (key.tag == SP_TAG_SYM || sp_rbval_is_string(key)) {
     if (dig) return;
     const char *nm = key.tag == SP_TAG_SYM ? sp_sym_to_s((sp_sym)key.v.i) : sp_rbval_string_bytes(key);
-    sp_raise_cls("NameError", sp_sprintf("no member '%s' in struct", nm ? nm : ""));
+    SP_GC_ROOT_RBVAL(key);
+    SP_GC_ROOT_RBVAL(recv);
+    const char *msg = sp_sprintf("no member '%s' in struct", nm ? nm : "");
+    sp_exc_stage_recv(recv);
+    if (key.tag == SP_TAG_SYM) sp_exc_stage_name(nm); else sp_exc_stage_name_str(nm);
+    sp_raise_cls("NameError", msg);
   }
   if (key.tag != SP_TAG_INT)
     sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Integer", sp_convert_src_name(key)));
@@ -11847,6 +11916,7 @@ sp_PolyArray *sp_sock_addr_rl(sp_File *f, int peer, int rl) {
   if (rl < 0) rl = f->rev_lookup;
   int named = 0;
   if (rl && port > 0) {
+    sp_offload_ask();
     named = sp_net_sock_host(sp_io_fd_use(f), peer, host, (int)sizeof host) == 0;
     sp_io_fd_unuse(f);
   }
@@ -13613,6 +13683,10 @@ sp_PolyArray *sp_poly_to_a_arr_as(sp_RbVal v, const char *m, int nil_ok) { v = s
   return NULL;
 }
 
+/* The walker of a boxed endless Integer Range (sp_poly_range_endless), which its each walks */
+sp_RbVal sp_poly_range_walker(sp_RbVal v) {
+  return sp_enum_walker_boxed(sp_box_obj(sp_poly_each_enum(v, "each"), SP_BUILTIN_ENUMERATOR));
+}
 /* The walker of the boxed endless String Range `box` (sp_poly_iter_walk):
    its members by succ, read as far as a block runs. */
 sp_RbVal sp_srange_endless_walker(sp_RbVal box) {
@@ -17283,9 +17357,16 @@ sp_RbVal sp_kw_splat_conv(sp_RbVal v, int user_ok) {
 }
 
 sp_RbVal sp_kernel_hash(sp_RbVal v) { v = sp_arr_res(v);
-  if (v.tag == SP_TAG_NIL || (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id) && sp_poly_length(v) == 0))
-    return sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH);
+  if (v.tag == SP_TAG_NIL) return sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH);
   if (v.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(v.cls_id)) return v;
+  /* (a builtin value's, a reopened Object's #to_hash, which CRuby asks before it takes an empty Array) */
+  if (SP_UNLIKELY(sp_root_conv_fn != NULL) && !sp_poly_is_user_obj(v)) {
+    sp_RbVal a;
+    SP_GC_ROOT_RBVAL(v);
+    if (sp_root_conv(v, 4, &a) && a.tag != SP_TAG_NIL) return sp_check_to_hash(a, NULL, v);
+  }
+  if (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id) && sp_poly_length(v) == 0)
+    return sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH);
   if (sp_poly_is_user_obj(v)) {
     sp_RbVal a = sp_box_nil();
     SP_GC_ROOT_RBVAL(v);
@@ -19705,7 +19786,8 @@ sp_PolyPolyHash *sp_PolyPolyHash_lift(sp_RbVal v) {
   SP_GC_ROOT_RBVAL(v);
   sp_PolyPolyHash *h = sp_PolyPolyHash_from_poly(v); SP_GC_ROOT(h);
   if (sp_poly_hash_ident(v)) { h->ident = TRUE; if (h->len > 0) sp_PolyPolyHash_rehash(h); }
-  sp_bivar_copy(v, sp_box_obj(h, SP_BUILTIN_POLY_POLY_HASH));
+  /* by the pointers: both are Hashes, and what sp_bivar_copy takes for a key differs by program (SP_TU_BIVAR_USER) */
+  sp_bivar_copy_obj(v.v.p, h);
   return h;
 }
 
@@ -19825,7 +19907,11 @@ void sp_poly_puts_to(sp_RbVal recv, sp_RbVal v) { recv = sp_arr_res(recv); v = s
   /* an object answering to_ary with an Array is that Array's lines, as
      CRuby's rb_io_puts asks before it writes and as the IO path above asks
      (sp_File_puts_val); nil keeps the object's to_s, any other answer is
-     the conversion's TypeError. The fresh Array stays rooted in v. */
+     the conversion's TypeError. The fresh Array stays rooted in v. A
+     String, also a subclass's instance with its own to_ary, is never
+     asked: rb_io_puts writes it first. */
+  const char *str0 = sp_rbval_string_bytes(v);
+  if (str0) { sp_poly_puts_line_to(recv, v, str0, sp_str_byte_len(str0)); return; }
   v = sp_poly_puts_operand(v);
   if (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id)) {
     /* one element per line, recursively; an Array holding itself prints
@@ -24122,7 +24208,7 @@ sp_ObjRange *sp_orange_new_typed(sp_RbVal f, sp_RbVal l, sp_int x) {
 sp_bool sp_orange_eq(const sp_ObjRange *a, const sp_ObjRange *b) {
   if (!a || !b) return a == b;
   SP_GC_ROOT(a); SP_GC_ROOT(b);
-  return a->excl == b->excl && sp_poly_eq(a->first, b->first) && sp_poly_eq(a->last, b->last);
+  return a->excl == b->excl && sp_poly_rb_equal(a->first, b->first) && sp_poly_rb_equal(a->last, b->last);
 }
 /* Range#eql?: the ends by their eql?, not their == (an object whose class
    defines <=> but not eql? is eql? only to itself) */
@@ -25789,15 +25875,21 @@ sp_RbVal sp_Object_ivar_set(sp_Object *o, sp_sym k, sp_RbVal v){
   sp_SymPolyHash_set(o->ivars,k,v);
   return v;
 }
+/* remove_instance_variable's NameError for the name k, which recv has not set */
+SP_COLD void sp_ivar_not_defined(sp_sym k, sp_RbVal recv) {
+  SP_GC_ROOT_RBVAL(recv);
+  const char *msg = sp_sprintf("instance variable %s not defined", sp_sym_to_s(k));
+  sp_exc_stage_recv(recv);   /* NameError#receiver = the object */
+  sp_exc_stage_name(sp_sym_to_s(k));   /* and #name, whole: the message holds it to 127 bytes */
+  sp_raise_cls("NameError", msg);
+}
 /* Object.new instance's remove_instance_variable: the value removed, FrozenError
    on a frozen object, NameError for a name it has not set */
 sp_RbVal sp_Object_ivar_remove(sp_Object *o, sp_sym k){
   SP_GC_ROOT(o);
   if(o&&sp_gc_is_frozen(o)) sp_raise_frozen_obj(sp_box_obj(o,SP_BUILTIN_OBJECT),(&("\xff" "can't modify frozen Object")[1]));
   if(!o||!o->ivars||!sp_SymPolyHash_has_key(o->ivars,k)){
-    sp_exc_stage_recv(sp_box_obj(o,SP_BUILTIN_OBJECT));   /* NameError#receiver = the object */
-    sp_exc_stage_name(sp_sym_to_s(k));   /* and #name, whole: the message holds it to 127 bytes */
-    sp_raise_cls("NameError", sp_sprintf("instance variable %s not defined", sp_sym_to_s(k)));
+    sp_ivar_not_defined(k, sp_box_obj(o,SP_BUILTIN_OBJECT));
   }
   return sp_SymPolyHash_delete_value(o->ivars,k);
 }
@@ -27387,12 +27479,14 @@ SP_COLD sp_RbVal sp_raise_method_name_error(const char *msg) {
   return sp_box_nil();
 }
 SP_COLD const char *sp_nomethod_class_msg(const char *m, sp_RbVal v) {
-  /* (NameError#receiver is that class; a class value's is its singleton class, not staged) */
-  if (v.tag != SP_TAG_CLASS) sp_exc_stage_recv(sp_box_class(sp_poly_class_val(v)));
+  /* (NameError#receiver is that class; a class value's is its singleton class) */
   /* (a class value's own class is its singleton class, #<Class:Foo>; a
      module value's CRuby names Module) */
   const char *cn = sp_poly_class_name(v);
-  if (v.tag == SP_TAG_CLASS && cn && strcmp(cn, "Class") == 0)
+  int cv = v.tag == SP_TAG_CLASS && cn && strcmp(cn, "Class") == 0;
+  if (!cv) sp_exc_stage_recv(sp_box_class(sp_poly_class_val(v)));
+  else if (v.cls_id != SP_CLASS_BY_NAME && !sp_sclass_id_p(v.v.i)) sp_exc_stage_recv(sp_box_class((sp_Class){sp_sclass_id((int)v.v.i)}));
+  if (cv)
     return sp_sprintf("undefined method '%s' for class '#<Class:%s>'", m, sp_class_val_display(v));
   /* (an object's class by its display, as CRuby names it: an anonymous class is `#<Class:0x...>`, not the
      compiler's own name for it) */

@@ -267,7 +267,7 @@ static void emit_def_fact(Compiler *c, int mi, DefFactFn f, void *ud, Buf *b) {
   if (na) { g_rtab_local = 1; buf_puts(b, "("); }
   for (int k = 0; k < na; k++) {
     buf_puts(b, "(");
-    emit_expr(c, preds[k], b);
+    emit_cond(c, preds[k], b);
     buf_puts(b, ") ? ");
     f(c, arms[k], b, ud);
     buf_puts(b, " : ");
@@ -340,7 +340,7 @@ void emit_scope_parameters_pushes(Compiler *c, int mi, int tr4, Buf *b) {
   MethodParam *v;
   int arms[COND_ARMS_MAX], preds[COND_ARMS_MAX], els, na = cond_dispatch_arms(c, mi, arms, preds, COND_ARMS_MAX, &els);
   for (int k = 0; k <= na; k++) {
-    if (k < na) { buf_puts(b, " if ("); emit_expr(c, preds[k], b); buf_puts(b, ") {"); }
+    if (k < na) { buf_puts(b, " if ("); emit_cond(c, preds[k], b); buf_puts(b, ") {"); }
     int n = scope_method_params(c, k < na ? arms[k] : na && els >= 0 ? els : mi, &v);
     emit_method_params_pushes(v, n, tr4, b);
     free(v);
@@ -4474,7 +4474,8 @@ static void emit_guarded_public_capture(Compiler *c, int id, const char *sym, in
 /* A public_method on a boxed receiver held in _t<tv>: a value of a class
    whose method of the name is private or protected where the capture runs
    raises CRuby's NameError, as the capture on an object of one class does
-   (CallPlan.closed). A visibility only the run decides is not asked here. */
+   (CallPlan.closed), asking the cells where only the run decides
+   (cplan_capture_arm_closed). */
 static void emit_boxed_public_capture_closed(Compiler *c, int id, const char *sym, int tv, Buf *b) {
   if (!sym || !nt_int(c->nt, id, "public_capture", 0)) return;
   /* (a method Ruby makes private wherever it is defined, whatever the value: its class's) */
@@ -4490,8 +4491,8 @@ static void emit_boxed_public_capture_closed(Compiler *c, int id, const char *sy
   for (int i = 0; i < n; i++) {
     int k = arms[i].cls;
     if (arms[i].mi < 0 || c->scopes[arms[i].mi].is_cmethod) continue;
-    int vis = cplan_method_vis(c, id, k, sym, 0, NULL);
-    if (vis != SP_VIS_PRIVATE && vis != SP_VIS_PROTECTED) continue;
+    int vis = cplan_capture_arm_closed(c, id, k, arms[i].mi, sym);
+    if (!vis) continue;
     /* (an exception subclass's object boxes as the builtin exception: its class is by name) */
     if (!open) {
       int exc = 0;
@@ -4501,7 +4502,13 @@ static void emit_boxed_public_capture_closed(Compiler *c, int id, const char *sy
       else buf_printf(b, "_t%d.cls_id", tv);
       buf_puts(b, ") {");
     }
-open = 1;
+    open = 1;
+    if (vis == CP_CLOSED_RUN) {
+      buf_printf(b, " case %d: ", k);
+      emit_capture_closed_cells(c, id, sym, k, 0, method_desc_class_name(c, k), k, b);
+      buf_puts(b, "break;");
+      continue;
+    }
     buf_printf(b, " case %d: sp_exc_stage_recv(sp_box_class((sp_Class){%d})); sp_exc_stage_name(", k, k);
     emit_str_literal(b, sym);
     buf_puts(b, "); sp_raise_cls(\"NameError\", (&(\"\\xff\" \"method '\" \"");
@@ -4599,7 +4606,7 @@ static void emit_captured_fn(Compiler *c, int mi, Buf *b) {
   if (!na) { buf_puts(b, "(sp_int)(uintptr_t)&"); buf_puts(b, mc_method(c, &c->scopes[mi])); return; }
   for (int k = 0; k < na; k++) {
     buf_puts(b, "((");
-    emit_expr(c, preds[k], b);
+    emit_cond(c, preds[k], b);
     buf_printf(b, ") ? (sp_int)(uintptr_t)&%s : ", mc_method(c, &c->scopes[arms[k]]));
   }
   buf_printf(b, "(sp_int)(uintptr_t)&%s", mc_method(c, &c->scopes[mi]));
@@ -5326,10 +5333,12 @@ static void emit_method_array_adapter(const char *bk, const char *bop, Repr br, 
                                       int *bop_argc, int *bop_ret, int *bop_is_adapter,
                                       int *bop_thunk, char *bop_sig, Buf *b) {
   TyKind brt = br.as_ty;
-  *mi_legacy = g_promote_mode ? 0 : 1;
+  /* (a boxed Array's adapter takes and gives boxed values in either mode) */
+  int boxed = g_promote_mode || sp_streq(bk, "Poly");
+  *mi_legacy = boxed ? 0 : 1;
   *bop_is_adapter = 1;
   *bop_argc = (bop[0] == 's') ? 2 : 1;  /* set=2, get/push=1 */
-  if (g_promote_mode) {
+  if (boxed) {
     *mi_poly = 1;
     *mi_pfixed = *bop_argc;
   }
@@ -5337,7 +5346,7 @@ static void emit_method_array_adapter(const char *bk, const char *bop, Repr br, 
   int ki = sp_streq(bk, "Poly") ? 2 : br.elem == TY_INT ? 0 : 1;
   int oi = bop[0] == 'g' ? 0 : bop[0] == 's' ? 1 : 2;
   TyKind art = method_obj_adapter_ret(brt, sym);
-  *bop_ret = g_promote_mode ? 5 /* SP_BM_RET_POLY */
+  *bop_ret = boxed ? 5 /* SP_BM_RET_POLY */
            : art == TY_INT_ARRAY ? 2 /* SP_BM_RET_INT_ARRAY */
            : art == TY_STR_ARRAY ? 3 /* SP_BM_RET_STR_ARRAY */
            : art == TY_STRING    ? 11 /* SP_BM_RET_STRBUF */
@@ -5345,13 +5354,23 @@ static void emit_method_array_adapter(const char *bk, const char *bop, Repr br, 
   for (int _q = 0; _q < *bop_argc; _q++) abi_sig_token(TY_INT, bop_sig + 8 * _q);
   if (ki == 1 && oi == 1) abi_sig_token(TY_STRING, bop_sig + 8);
   else if (ki == 1 && oi == 2) abi_sig_token(TY_STRING, bop_sig);
-  else if (ki == 2) abi_sig_token(TY_POLY, bop_sig);
+  else if (ki == 2 && oi != 0) abi_sig_token(TY_POLY, bop_sig + (oi == 1 ? 8 : 0));
   bop_sig[8 * (*bop_argc)] = 0;
   if (!bam_done[ki][oi]) {
     bam_done[ki][oi] = 1;
     const char *uncast = (ki == 0) ? "" : "(const char *)(uintptr_t)";
-    if (ki == 2) {
-      /* a boxed Array's push (promote only): the value goes in as it is */
+    if (ki == 2 && oi == 0) {
+      buf_puts(&g_pbuf.proc_protos, "static sp_RbVal _bam_PolyArray_get(void *a, sp_RbVal i);\n");
+      buf_puts(&g_pbuf.procs, "static sp_RbVal _bam_PolyArray_get(void *a, sp_RbVal i) {\n"
+                              "  return sp_poly_index_poly(sp_box_poly_array((sp_PolyArray *)a), i);\n}\n");
+    } else if (ki == 2 && oi == 1) {
+      buf_puts(&g_pbuf.proc_protos, "static sp_RbVal _bam_PolyArray_set(void *a, sp_RbVal i, sp_RbVal v);\n");
+      buf_puts(&g_pbuf.procs, "static sp_RbVal _bam_PolyArray_set(void *a, sp_RbVal i, sp_RbVal v) {\n"
+                              "  if (i.tag == SP_TAG_OBJ && i.v.p && sp_poly_is_range_kind(i.cls_id))"
+                              " (void)sp_poly_splice_range(sp_box_poly_array((sp_PolyArray *)a), sp_range_ix_poly(i), v);\n"
+                              "  else sp_PolyArray_set((sp_PolyArray *)a, sp_poly_arg_int_chk(i), v);\n  return v;\n}\n");
+    } else if (ki == 2) {
+      /* a boxed Array's push: the value goes in as it is */
       buf_printf(&g_pbuf.proc_protos, "static sp_RbVal _bam_PolyArray_push(void *a, sp_RbVal v);\n");
       buf_puts(&g_pbuf.procs, "static sp_RbVal _bam_PolyArray_push(void *a, sp_RbVal v) {\n"
                               "  sp_PolyArray_push((sp_PolyArray *)a, v);\n"
@@ -5570,7 +5589,9 @@ static void emit_method_capture(Compiler *c, int id, Buf *b, const NodeTable *nt
   Repr br = repr_of(c, recv);
   const char *bk = ty_is_array(br.as_ty) ? array_kind(br.as_ty) : NULL;
   const char *bop = mi < 0 && bk && (br.elem == TY_INT || br.elem == TY_STRING) ? typed_array_adapter_op(sym) : NULL;
-  if (!bop && mi < 0 && g_promote_mode && br.as_ty == TY_POLY_ARRAY && sp_streq(sym, "push")) { bop = "push"; bk = "Poly"; }
+  /* (an Array the wrapper maker saw hold Integers, and left to the adapter, may be boxed by the end: a store the types
+     reached later, or --int-overflow=promote) */
+  if (!bop && mi < 0 && br.as_ty == TY_POLY_ARRAY && (bop = typed_array_adapter_op(sym)) != NULL) bk = "Poly";
   int in_c = 1;
   if (bop) builtin_method_params("Array", sym, &in_c);
   const char *pp = proc_params_arg(mi >= 0 ? method_proc_params(c, mi) : bop && in_c ? PROC_PARAMS_ARITY : PROC_PARAMS_LIST);
@@ -6094,7 +6115,7 @@ static int emit_capture_plan(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     }
     emit_capture_closed_cells(c, id, method_sym_arg(c, id), plan.closed_cls,
                               plan.closed_sg,
-                              method_desc_class_name(c, plan.closed_cls), b);
+                              method_desc_class_name(c, plan.closed_cls), -1, b);
     if (!emit_method_obj_target(c, id, b, nt, name, recv, argc, argv, mi, NULL)) {
       view_unwind(mark);
       buf_erase(b, at, b->len - at);
@@ -6137,7 +6158,7 @@ static int emit_capture_plan(Compiler *c, int id, Buf *b, const NodeTable *nt, c
                               captured_name ? -1 : boxed_receiver, b);
   if (run) emit_capture_closed_cells(c, id, method_sym_arg(c, id), plan.closed_cls,
                                      plan.closed_sg,
-                                     method_desc_class_name(c, plan.closed_cls), b);
+                                     method_desc_class_name(c, plan.closed_cls), -1, b);
   for (int i = 0; i < n; i++) {
     if (i) buf_puts(b, "else ");
     /* (an arm of an arm: under both tests, cplan_method_arms) */
@@ -6989,6 +7010,14 @@ int emit_send_blind(Compiler *c, int id, Buf *b) {
           buf_puts(b, "); })");
         }
         else buf_puts(b, "(((0)");
+        /* a class value whose class has a class method of the name takes the dispatch, which runs it */
+        int ncls = 0;
+        for (int k = 0; k < c->nclasses; k++) {
+          if (!send_class_owns(c, id, srcv, k, nt_str(c->nt, id, "name"))) continue;
+          if (ncls++) buf_printf(b, " || _t%d.cls_id == %d", tv, k);
+          else buf_printf(b, " || (_t%d.tag == SP_TAG_CLASS && (_t%d.cls_id == %d", tv, tv, k);
+        }
+        if (ncls) buf_puts(b, "))");
         /* a builtin value whose class below Object answers the name
            (Integer#to_s) takes the dispatch too: its method comes before
            the top-level def */
