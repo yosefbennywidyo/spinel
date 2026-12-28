@@ -971,17 +971,17 @@ static void emit_poly_native_arm_n(Compiler *c, int id, const char *name, const 
   const int *argv = U->argv, *atmp = U->atmp;
   const TyKind *atmp_ty = U->atmp_ty;
   /* a lone splat goes whole to a binding that is all :rest, and one beside
-     other arguments in the array of them all */
-  if (has_splat_arg && kwh < 0 && c->classes[k].instantiated) {
+     other arguments in the array of them all (stk: the splat's list with the keywords' Hash after it) */
+  if (has_splat_arg && cplan_native_splat_listed(c->nt, argv, pos_argc, kwh) && c->classes[k].instantiated) {
     const NativeMethod *rm = cplan_native_all_rest(c, nk, name);
     Buf cb, all; memset(&cb, 0, sizeof cb); memset(&all, 0, sizeof all);
     int sp = stk >= 0 ? stk : atmp[0];
-    if (argc > 1) {
+    if (pos_argc > 1) {
       sp = ++g_tmp;
       emit_root_new(&all, "sp_PolyArray", sp, " ");
-      for (int a = 0; a < argc; a++) {
+      for (int a = 0; a < pos_argc; a++) {
         if (nt_kind(c->nt, argv[a]) == NK_SplatNode) {
-          buf_printf(&all, "sp_PolyArray_append_all(_t%d, _t%d); ", sp, atmp[a]);
+          buf_printf(&all, "sp_PolyArray_append_all(_t%d, _t%d); ", sp, kwh >= 0 ? stk : atmp[a]);
           continue;
         }
         char tn[32]; snprintf(tn, sizeof tn, "_t%d", atmp[a]);
@@ -992,7 +992,11 @@ static void emit_poly_native_arm_n(Compiler *c, int id, const char *name, const 
       }
     }
     if (!rm) {   /* bindings of fixed counts: one is chosen by the length (`io.gets(*args)`) */
-      if (emit_poly_native_splat_arm(c, k, nk, name, tv, sp, tr, ret, plan_slot_oint(c, id, ret), is_setter_val, &cb)) {
+      char kws[40];
+      if (kwall >= 0) snprintf(kws, sizeof kws, "(_t%d->len > 0)", kwall);
+      else snprintf(kws, sizeof kws, "1");
+      if (emit_poly_native_splat_arm(c, k, nk, name, tv, sp, tr, ret, plan_slot_oint(c, id, ret), is_setter_val,
+                                     kwh >= 0 ? kws : NULL, &cb)) {
         buf_printf(b, " case %d: {%s%s break; }", k, all.p ? all.p : "", cb.p);
         if (g_plan_check) pa_observe(PA_NATIVE, k, -1, TY_UNKNOWN, PC_SAME);
       }
@@ -3152,8 +3156,8 @@ void poly_specials_n(Compiler *c, int id, const char *name, int argc, const int 
     if (nk >= 0) {
       /* a splat goes to a binding that is all :rest, or to the one of its count, as the plan's arm and
          its emission take it (`io.print(*parts)`, `io.gets(*args)` on a boxed StringIO) */
-      if (has_splat_arg) ncand += kwh < 0 && c->classes[k].instantiated &&
-                                  (cplan_native_all_rest(c, nk, name) || emit_poly_native_splat_arm(c, k, nk, name, 0, 0, 0, TY_POLY, 0, 0, NULL));
+      if (has_splat_arg) ncand += cplan_native_splat_listed(nt, argv, pos_argc, kwh) && c->classes[k].instantiated &&
+                                  (cplan_native_all_rest(c, nk, name) || emit_poly_native_splat_arm(c, k, nk, name, 0, 0, 0, TY_POLY, 0, 0, NULL, NULL));
       else if (c->classes[k].instantiated) {
         for (int n = kw_pos ? pos_argc : argc; n <= argc; n++) {
           int nmi = comp_native_method_find(c, nk, name, n, 0);
@@ -3594,9 +3598,13 @@ void emit_poly_prearms_n(Compiler *c, int id, const char *name, const PolySpecia
      its argument must be a String: another class is CRuby's TypeError,
      and a boxed one is checked at run time. */
   if (is_include) if (g_plan_check) pa_observe(PA_BUILTIN, PA_KEY_BUILTIN + PB_INCLUDE, -1, TY_UNKNOWN, PC_SAME);
+  /* (a reopened String's own is a class arm of the switch) */
+  int inc_str_own = is_include && core_reopen_answers(c, id, CORE_STRING, name);
   if (is_include && pop != PRN_INCLUDE_P) {
-    buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
-    buf_printf(b, ") sp_raise_poly_nomethod(\"%s\", _t%d);\nelse ", name, tv);
+    if (!inc_str_own) {
+      buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
+      buf_printf(b, ") sp_raise_poly_nomethod(\"%s\", _t%d);\nelse ", name, tv);
+    }
     /* key? and has_key? are Hash methods: an Array or a Range raises
        NoMethodError, where the include? arms below returned its membership */
     /* (each family's guard stands apart: a reopened Array's key? leaves a
@@ -3621,6 +3629,7 @@ void emit_poly_prearms_n(Compiler *c, int id, const char *name, const PolySpecia
   }
   /* (a String narrowed out of a boxed slot is held as that box: the boxed
      arm below reads it) */
+  else if (inc_str_own) { }
   else if (is_include && repr_as_ty(c, argv[0]) == TY_STRING && atmp_ty[0] != TY_POLY)
     { buf_puts(b, "if ("); emit_str_kind_test(c, name, str_own_vis(c, id), b, "_t%d", tv);
       buf_printf(b, ") { _t%d = %ssp_str_include(sp_poly_recv_s(_t%d, \"include?\"), %s)%s; }\nelse ",
@@ -4921,6 +4930,24 @@ static int emit_poly_plan_default_n(Compiler *c, int id, const char *name, int k
    String#index, find_index, then the builtin surface or the raise); for a
    name a builtin answers by its own kind, that name's (first(n), delete,
    dig, values_at, merge, `[]` and fetch). */
+/* The raise of the `each` of builtins/enumerable.rb's copy on its own receiver (`tally` is `__enum_tally(v)`), where no
+   arm took the value: it has none of Enumerable's methods, so the error names the one the program called
+   (enum_walk_name). An instance of a class that includes Enumerable and has no each lacks the each itself. 0 for any
+   other call. */
+static int emit_enum_copy_miss_raise(Compiler *c, int id, const char *name, int tv, Buf *b) {
+  const char *wn = enum_walk_name(c, id, nt_ref(c->nt, id, "receiver"), name);
+  if (sp_streq(wn, name)) return 0;
+  Buf in; memset(&in, 0, sizeof in);
+  for (int k = 0; k < c->nclasses; k++) {
+    if (comp_class_is_module(c, &c->classes[k]) || !comp_enum_reaches(c, k) || call_target(c, id, k, name, 0, NULL) >= 0) continue;
+    buf_printf(&in, "%s_t%d.cls_id == %d", in.p ? " || " : "", tv, k);
+  }
+  if (in.p) buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(_t%d.tag == SP_TAG_OBJ && (%s) ? \"%s\" : \"%s\", _t%d)); break;",
+                       tv, in.p, name, c_lit_text(wn), tv);
+  else buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(wn), tv);
+  free(in.p);
+  return 1;
+}
 /* The raise of a dispatch's default no arm took (the receiver in _t<tv>): NoMethodError for the name. For the
    method_missing a call was split into (cls_value_raise_name), on a value whose class has none, the miss of the
    call as written, its name and its arguments past the name's, as CRuby's BasicObject#method_missing gives it. The error
@@ -4930,6 +4957,7 @@ static void emit_poly_miss_raise(Compiler *c, int id, const char *name, const Po
   int argc = T->argc, from = wn != name;
   if (argc < 1 || T->pos_argc != argc || !T->atmp || !T->atmp_ty ||
       nt_argv_has(c->nt, T->argv, argc, NT_ARG_SPLAT | NT_ARG_BLOCK | NT_ARG_KEYWORDS)) {
+    if (sp_streq(name, "each") && emit_enum_copy_miss_raise(c, id, name, tv, b)) return;
     buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(name), tv);
     return;
   }
@@ -5476,8 +5504,11 @@ void emit_poly_last_default(Compiler *c, int id, int recv, const char *name, int
   if (!kept && done == 0 && argc == 0 && nt_ref(c->nt, id, "block") < 0 && (rself_vcall || cplan_bare_default_nameerror(c, id)))
     buf_printf(b, " default: sp_raise_cls(\"NameError\", sp_stage_recv_msg(sp_sprintf(\"undefined local variable or method '%%s' "
                   "for %%s\", \"%s\", sp_nomethod_recv_desc(_t%d)), _t%d)); break;", name, tv, tv);
-  else if (!kept && done == 0)
-    buf_printf(b, " default: sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(name), tv);
+  else if (!kept && done == 0) {
+    buf_puts(b, " default:");
+    if (!(sp_streq(name, "each") && emit_enum_copy_miss_raise(c, id, name, tv, b)))
+      buf_printf(b, " sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)); break;", c_lit_text(name), tv);
+  }
 }
 
 /* Does a call on a poly receiver re-enter as an Array call, its elements

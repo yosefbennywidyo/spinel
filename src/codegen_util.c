@@ -23,14 +23,7 @@ Buf *g_pre = NULL;
    per-unit recovery point armed by the output driver (codegen.c), so one run
    surfaces every unsupported construct instead of aborting on the first. */
 CgUnsupState g_unsup = { .armed = 0 };
-/* Collection is how every compile runs: a refusal stopped the run at the
-   first one, and a program brought over from CRuby learned its gaps one
-   compile at a time. Now each unit's refusals are reported and the next
-   unit is emitted; the run still fails at the end (codegen_program), and
-   nothing is written. SP_COLLECT_ERRORS keeps its old meaning on top: the
-   gaps are dropped and the rest is emitted anyway, which is what the
-   collect-errors gate and a reduction want. */
-int collect_mode(void) { return 1; }
+/* collect_mode is defined in compiler.c. */
 /* --defer-refusals: a refused statement compiles to a raise of
    NotImplementedError (naming the refusal) where it stands, and a method
    refused outside its statements to one that raises when it is called; the
@@ -638,214 +631,6 @@ int hold_recv_open(Compiler *c, int recv, TyKind type, Buf *b, Buf *rb) {
   return 1;
 }
 
-static void buf_grow(Buf *b, size_t need) {
-  size_t nc = b->cap ? b->cap * 2 : 256;
-  while (nc < need) nc *= 2;
-  b->p = sp_xrealloc(b->p, nc);
-  b->cap = nc;
-}
-void buf_reserve(Buf *b, size_t extra) {
-  size_t need = b->len + extra + 1;
-  if (need > b->cap) buf_grow(b, need);
-}
-void buf_putn(Buf *b, const char *s, size_t n) {
-  if (b->len + n + 1 > b->cap) buf_grow(b, b->len + n + 1);
-  if (n) memcpy(b->p + b->len, s, n);
-  b->len += n;
-  b->p[b->len] = '\0';
-}
-void buf_puts(Buf *b, const char *s) { buf_putn(b, s, strlen(s)); }
-/* Remove `n` bytes at `off`. Used to take back a prologue line the emitter had
-   to write before it could know whether the body would need it. */
-void buf_erase(Buf *b, size_t off, size_t n) {
-  if (off > b->len || n == 0) return;
-  if (off + n > b->len) n = b->len - off;
-  memmove(b->p + off, b->p + off + n, b->len - off - n);
-  b->len -= n;
-  b->p[b->len] = '\0';
-}
-/* Remove the n ranges r (each at most once, in any order; overlapping or
-   repeated ranges count as one span) in one pass: the text between them
-   moves once, however many ranges come before it. */
-static int buf_range_cmp(const void *x, const void *y) {
-  size_t a = ((const BufRange *)x)->off, b = ((const BufRange *)y)->off;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-void buf_erase_ranges(Buf *b, BufRange *r, int n) {
-  if (n <= 0 || !b->p) return;
-  if (n > 1) qsort(r, (size_t)n, sizeof *r, buf_range_cmp);
-  size_t w = r[0].off < b->len ? r[0].off : b->len, rd = w;
-  for (int i = 0; i < n; i++) {
-    size_t lo = r[i].off < b->len ? r[i].off : b->len;
-    size_t hi = r[i].len > b->len - lo ? b->len : lo + r[i].len;
-    if (lo > rd) { memmove(b->p + w, b->p + rd, lo - rd); w += lo - rd; rd = lo; }
-    if (hi > rd) rd = hi;
-  }
-  if (rd < b->len) { memmove(b->p + w, b->p + rd, b->len - rd); w += b->len - rd; }
-  b->len = w;
-  b->p[b->len] = '\0';
-}
-/* Insert `text` into `b` at byte offset `at` (at most its length). */
-void buf_insert_at(Buf *b, size_t at, const char *text) {
-  if (!text || !text[0]) return;
-  if (at > b->len) at = b->len;
-  size_t tlen = strlen(text);
-  if (b->p && text >= b->p && text < b->p + b->cap) {
-    char *copy = sp_xmalloc(tlen + 1);
-    memcpy(copy, text, tlen + 1);
-    buf_insert_at(b, at, copy);
-    free(copy);
-    return;
-  }
-  if (b->len + tlen + 1 > b->cap) buf_grow(b, b->len + tlen + 1);
-  memmove(b->p + at + tlen, b->p + at, b->len - at);
-  memcpy(b->p + at, text, tlen);
-  b->len += tlen;
-  b->p[b->len] = '\0';
-}
-/* Fast direct formatter for the specifiers codegen uses almost exclusively
-   (%s, %d, %u, %c, %%, %lld, %ld, %zu, %.*s); rolls back and falls back to
-   vsnprintf on anything else (width, flags, floats, hex, NULL, self-alias). */
-static void buf_vappendf(Buf *b, const char *fmt, va_list ap) {
-  va_list aq;
-  va_copy(aq, ap);
-  size_t start_len = b->len;
-  const char *p = fmt;
-  while (*p) {
-    const char *q = p;
-    while (*q && *q != '%') q++;
-    if (q > p) {
-      size_t n = (size_t)(q - p);
-      if (b->len + n + 1 > b->cap) buf_grow(b, b->len + n + 1);
-      memcpy(b->p + b->len, p, n);
-      b->len += n;
-    }
-    if (!*q) break;
-    p = q + 1;
-    char ch = *p++;
-    if (ch == 's') {
-      const char *s = va_arg(ap, const char *);
-      if (!s || (b->p && s >= b->p && s < b->p + b->cap)) goto fallback;
-      size_t n = strlen(s);
-      if (b->len + n + 1 > b->cap) buf_grow(b, b->len + n + 1);
-      memcpy(b->p + b->len, s, n);
-      b->len += n;
-    } else if (ch == 'd') {
-      int v = va_arg(ap, int);
-      char num[24];
-      unsigned int u = v < 0 ? (0u - (unsigned int)v) : (unsigned int)v;
-      int k = 0;
-      do { num[k++] = (char)('0' + (u % 10u)); u /= 10u; } while (u);
-      if (v < 0) num[k++] = '-';
-      if (b->len + (size_t)k + 1 > b->cap) buf_grow(b, b->len + (size_t)k + 1);
-      char *dst = b->p + b->len;
-      for (int i = 0; i < k; i++) dst[i] = num[k - 1 - i];
-      b->len += (size_t)k;
-    } else if (ch == 'c') {
-      char c = (char)va_arg(ap, int);
-      if (b->len + 2 > b->cap) buf_grow(b, b->len + 2);
-      b->p[b->len++] = c;
-    } else if (ch == '%') {
-      if (b->len + 2 > b->cap) buf_grow(b, b->len + 2);
-      b->p[b->len++] = '%';
-    } else if (ch == 'u') {
-      unsigned int u = va_arg(ap, unsigned int);
-      char num[24];
-      int k = 0;
-      do { num[k++] = (char)('0' + (u % 10u)); u /= 10u; } while (u);
-      if (b->len + (size_t)k + 1 > b->cap) buf_grow(b, b->len + (size_t)k + 1);
-      char *dst = b->p + b->len;
-      for (int i = 0; i < k; i++) dst[i] = num[k - 1 - i];
-      b->len += (size_t)k;
-    } else if (ch == 'l' && p[0] == 'l' && p[1] == 'd') {
-      p += 2;
-      long long v = va_arg(ap, long long);
-      char num[32];
-      unsigned long long u = v < 0 ? (0ULL - (unsigned long long)v) : (unsigned long long)v;
-      int k = 0;
-      do { num[k++] = (char)('0' + (u % 10ULL)); u /= 10ULL; } while (u);
-      if (v < 0) num[k++] = '-';
-      if (b->len + (size_t)k + 1 > b->cap) buf_grow(b, b->len + (size_t)k + 1);
-      char *dst = b->p + b->len;
-      for (int i = 0; i < k; i++) dst[i] = num[k - 1 - i];
-      b->len += (size_t)k;
-    } else if (ch == 'l' && p[0] == 'd') {
-      p += 1;
-      long v = va_arg(ap, long);
-      char num[32];
-      unsigned long u = v < 0 ? (0UL - (unsigned long)v) : (unsigned long)v;
-      int k = 0;
-      do { num[k++] = (char)('0' + (u % 10UL)); u /= 10UL; } while (u);
-      if (v < 0) num[k++] = '-';
-      if (b->len + (size_t)k + 1 > b->cap) buf_grow(b, b->len + (size_t)k + 1);
-      char *dst = b->p + b->len;
-      for (int i = 0; i < k; i++) dst[i] = num[k - 1 - i];
-      b->len += (size_t)k;
-    } else if (ch == 'z' && p[0] == 'u') {
-      p += 1;
-      size_t u = va_arg(ap, size_t);
-      char num[32];
-      int k = 0;
-      do { num[k++] = (char)('0' + (u % 10u)); u /= 10u; } while (u);
-      if (b->len + (size_t)k + 1 > b->cap) buf_grow(b, b->len + (size_t)k + 1);
-      char *dst = b->p + b->len;
-      for (int i = 0; i < k; i++) dst[i] = num[k - 1 - i];
-      b->len += (size_t)k;
-    } else if (ch == '.' && p[0] == '*' && p[1] == 's') {
-      p += 2;
-      int prec = va_arg(ap, int);
-      const char *s = va_arg(ap, const char *);
-      if (!s || prec < 0 || (b->p && s >= b->p && s < b->p + b->cap)) goto fallback;
-      size_t n = strnlen(s, (size_t)prec);
-      if (b->len + n + 1 > b->cap) buf_grow(b, b->len + n + 1);
-      if (n) memcpy(b->p + b->len, s, n);
-      b->len += n;
-    } else {
-      goto fallback;
-    }
-  }
-  if (!b->p) buf_grow(b, 1);
-  b->p[b->len] = '\0';
-  va_end(aq);
-  return;
-
-fallback:
-  b->len = start_len;
-  if (b->p) b->p[start_len] = '\0';
-  {
-    char tmp[512];
-    va_list ar;
-    va_copy(ar, aq);
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ar);
-    va_end(ar);
-    if (n >= 0) {
-      if ((size_t)n < sizeof(tmp)) {
-        buf_putn(b, tmp, (size_t)n);
-      } else {
-        char *big = sp_xmalloc((size_t)n + 1);
-        vsnprintf(big, (size_t)n + 1, fmt, aq);
-        buf_putn(b, big, (size_t)n);
-        free(big);
-      }
-    }
-  }
-  va_end(aq);
-}
-/* Replace `b`'s text with the formatted one, reusing its storage. */
-void buf_vsetf(Buf *b, const char *fmt, va_list ap) {
-  b->len = 0;
-  buf_vappendf(b, fmt, ap);
-}
-void buf_setf(Buf *b, const char *fmt, ...) {
-  va_list ap; va_start(ap, fmt);
-  buf_vsetf(b, fmt, ap);
-  va_end(ap);
-}
-void buf_printf(Buf *b, const char *fmt, ...) {
-  va_list ap; va_start(ap, fmt);
-  buf_vappendf(b, fmt, ap);
-  va_end(ap);
-}
 int  g_indent = 0;
 /* Node id whose safe-nav (&.) guard is already emitted; the re-entrant
    emit_call skips the guard block for exactly this node. */
@@ -1415,7 +1200,7 @@ void ren_unpark(RenPark *p) {
    value is THAT block's tail, not the union the node cache holds over every
    call site -- a second site whose block answers another class was compiled
    as the first one's (#3784). Installed by codegen_main; NULL elsewhere. */
-int (*sp_yield_site_type_hook)(const Compiler *c, int id, TyKind *out) = NULL;
+/* sp_yield_site_type_hook is defined in compiler.c. */
 /* `blk.call(...)` on the enclosing method's own block parameter, which the
    inliner splices exactly as it splices a `yield`. Its cached type is the one
    the proc form has -- a Proc call answers poly -- but the spliced form
@@ -1707,7 +1492,6 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   int bn = 0;
   const int *bb = bbody >= 0 ? nt_arr(c->nt, bbody, "body", &bn) : NULL;
   if (bn <= 0 || !bb) return 0;
-  int tail = bb[bn - 1];
   /* The answer is the tail of the block the splice runs last
      (yield_answering_block, as emit_boxed reads it): a tail yield's own
      cache is the union over every expansion. */
@@ -1715,8 +1499,7 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
   int ab = yield_answering_block(c, &nx, &carried);
   int abody = nt_ref(c->nt, ab, "body"), an = 0;
   const int *as = abody >= 0 ? nt_arr(c->nt, abody, "body", &an) : NULL;
-  if (an > 0) tail = as[an - 1];
-  TyKind bt = comp_ntype_settled(c, tail);
+  TyKind bt = an > 0 ? comp_ntype_settled(c, as[an - 1]) : TY_NIL;
   /* a `next v` leaves the block with v: the value is the tail OR any next
      (`{ |i| next 7 if i == 1; nil }` is 7 or nil, not nil). A void tail (a
      `raise`) beside a `next v` joins as nil, as yield_value_type's does:
@@ -1726,6 +1509,8 @@ int sp_yield_site_type(const Compiler *c, int id, TyKind *out) {
      leaves the node's own (unified) type in place */
   if (ty_is_unknown_or_void(bt)) return 0;
   if (!ty_is_unknown_or_void(nx)) bt = ty_unify(bt, nx);
+  /* (nor one no path of the block reaches: its type is what the jumps carry away) */
+  else if (block_never_answers((Compiler *)c, abody)) return 0;
   *out = bt;
   return 1;
 }
@@ -2716,10 +2501,6 @@ static int cvar_write_in_body(Compiler *c, const int *par, int id) {
   return 0;
 }
 
-static int cvar_name_cmp(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
 /* Is each class variable `nm` of the program set by such a statement? A
    read of one that is takes no check. The names that are not are listed
    once, at the first question (all asked while emitting C). */
@@ -2748,11 +2529,11 @@ static int cvar_surely_set(Compiler *c, const char *nm) {
       free(set[i]);
     }
     free(set);
-    if (c->cvar_unset.n) qsort(c->cvar_unset.names, (size_t)c->cvar_unset.n, sizeof *c->cvar_unset.names, cvar_name_cmp);
+    if (c->cvar_unset.n) qsort(c->cvar_unset.names, (size_t)c->cvar_unset.n, sizeof *c->cvar_unset.names, sp_str_ptr_cmp);
     c->cvar_unset.built = 1;
   }
   return !c->cvar_unset.n ||
-         !bsearch(&nm, c->cvar_unset.names, (size_t)c->cvar_unset.n, sizeof *c->cvar_unset.names, cvar_name_cmp);
+         !bsearch(&nm, c->cvar_unset.names, (size_t)c->cvar_unset.n, sizeof *c->cvar_unset.names, sp_str_ptr_cmp);
 }
 
 /* Does the program ask whether class variable `nm` ("@@x") is set yet --
@@ -2760,7 +2541,6 @@ static int cvar_surely_set(Compiler *c, const char *nm) {
    `class_variable_get(:@@x)`, which raises while it is not? Only such a
    cvar carries a cvar_<C>_<x>__set flag, so every other program's writes
    stay plain stores. */
-static int probed_name_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 static const char cvar_probed_any[] = "";
 /* the name node k asks about, cvar_probed_any for a computed one, or NULL */
 static const char *cvar_probed_at(const NodeTable *nt, int k) {
@@ -2804,10 +2584,10 @@ int cvar_defined_probed(Compiler *c, const char *nm) {
       }
       names[n++] = s;
     }
-    if (n > 1) qsort(names, (size_t)n, sizeof *names, probed_name_cmp);
+    if (n > 1) qsort(names, (size_t)n, sizeof *names, sp_str_ptr_cmp);
     k_nt = nt; k_count = nt->count; k_edits = nt->edits; k_st = nt_stamp(nt);
   }
-  return any || (n > 0 && bsearch(&nm, names, (size_t)n, sizeof *names, probed_name_cmp) != NULL);
+  return any || (n > 0 && bsearch(&nm, names, (size_t)n, sizeof *names, sp_str_ptr_cmp) != NULL);
 }
 
 /* May a read of `nm` find it unset: no class body surely assigns it, or a
@@ -2973,10 +2753,6 @@ void emit_cvar_name_error(Compiler *c, int cid, const char *nm, Buf *b) {
   emit_cvar_name_error_staged(c, cid, nm, "sp_exc_stage_name", b);
 }
 
-static int cvar_written_cmp(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
 /* Does the program write a Symbol of class variable name `nm`, as the
    variable or as `:nm`? The names are listed once, at the first question. */
 static int cvar_name_written(Compiler *c, const char *nm) {
@@ -2993,11 +2769,11 @@ static int cvar_name_written(Compiler *c, const char *nm) {
       SP_VEC_ENSURE(c->cvar_written.names, cap, c->cvar_written.n + 1, 8);
       c->cvar_written.names[c->cvar_written.n++] = v;
     }
-    if (c->cvar_written.n) qsort(c->cvar_written.names, (size_t)c->cvar_written.n, sizeof *c->cvar_written.names, cvar_written_cmp);
+    if (c->cvar_written.n) qsort(c->cvar_written.names, (size_t)c->cvar_written.n, sizeof *c->cvar_written.names, sp_str_ptr_cmp);
     c->cvar_written.built = 1;
   }
   return c->cvar_written.n &&
-         bsearch(&nm, c->cvar_written.names, (size_t)c->cvar_written.n, sizeof *c->cvar_written.names, cvar_written_cmp);
+         bsearch(&nm, c->cvar_written.names, (size_t)c->cvar_written.n, sizeof *c->cvar_written.names, sp_str_ptr_cmp);
 }
 
 /* NameError#name is the Symbol of the name where there is one, else the
@@ -4778,7 +4554,7 @@ static const LocalVar *const_resolved_value_slot(Compiler *c, int id, int owner,
 typedef struct { const LocalVar *lv; int site, mod, compatible; } ConstFallback;
 static ConstFallback *const_fallbacks(Compiler *c, int id, const LocalVar *lv, int *count) {
   *count = 0;
-  if (!lv || id < 0 || nt_kind(c->nt, id) != NK_ConstantReadNode ||
+  if (!lv || id < 0 || !nt_is_const_ref_kind(nt_kind(c->nt, id)) ||
       (!const_has_flag(lv) && !nt_int(c->nt, id, "cmx_mod", 0))) return NULL;
   int n;
   ElabConstFallback *owners = elab_const_fallbacks(c, id, lv->name, &n);
@@ -5093,16 +4869,7 @@ static void emit_const_slot_read_at(Compiler *c, int id, const LocalVar *lv, con
 /* native binding (Path B): map a spinel type spec to the C type at the ABI
    boundary. any -> the boxed value; string -> the runtime string; scalars
    pass by value. */
-/* Kinds whose C representation is a struct passed BY VALUE (see c_type_name).
-   A struct never implicitly converts to or from anything else in C, so a
-   parameter and an argument that disagree here can never be the same call --
-   unlike the numeric scalars, where int-into-float is an ordinary conversion. */
-int ty_is_struct_valued(TyKind t) {
-  /* a builtin kind's ty_traits row says (types.c); a user object's
-     by-value class is asked of the class (comp_ty_value_obj) */
-  const TyTraits *tr = ty_traits_of(t);
-  return tr ? tr->struct_valued : 0;
-}
+/* ty_is_struct_valued is defined in types.c. */
 
 const char *native_c_type(const char *spec) {
   if (!spec) return "void";
@@ -5441,7 +5208,7 @@ void emit_text_conversion(Compiler *c, int node, Repr source, Repr dest, int how
       buf_printf(b, "({ %s _t%d = (%s); _t%d ? %s(_t%d) : NULL; })", ct, t, text, t, fn, t);
     }
     else {
-      buf_puts(b, "sp_poly_as_poly_poly_hash(");
+      buf_puts(b, "sp_PolyPolyHash_lift(");
       emit_boxed_text(c, from, text, b);
       buf_puts(b, ")");
     }
@@ -5785,10 +5552,6 @@ static int plain_int_op(Compiler *c, int id, const char *nm) {
     }
   return 0;
 }
-static int plain_expr_vp_special(VoWalk *w, const VpLeaf *leaf, int depth, void *ud) {
-  (void)w; (void)leaf; (void)depth; (void)ud;
-  return 0; /* VPK_NIL (missing else / empty branch) or VPK_GAVE_UP -> may be nil */
-}
 
 static int plain_local_walk(VoWalk *w, Compiler *c, Scope *s, const char *name, int depth) {
   LocalVar *lv = s && name ? scope_local(s, name) : NULL;
@@ -5852,7 +5615,7 @@ static VoAction plain_expr_node(VoWalk *w, int n, int depth, void *ud) {
     return (val >= 0 && vo_walk_node(w, val, depth + 1)) ? VO_STOP_1 : VO_STOP_0;
   }
   /* VP joins: plain when the join itself has TY_INT repr, every value position
-     is a plain INT, and no branch implicitly yields nil (plain_expr_vp_special). */
+     is a plain INT, and no branch implicitly yields nil (vo_special_none). */
   case NK_ParenthesesNode: case NK_StatementsNode: case NK_ElseNode:
   case NK_IfNode: case NK_UnlessNode: case NK_CaseNode: case NK_CaseMatchNode:
   case NK_BeginNode: case NK_RescueModifierNode: case NK_AndNode: case NK_OrNode:
@@ -5910,7 +5673,7 @@ int int_value_plain(Compiler *c, int node) {
     .capped_val = 0,
     .cycle_val = 1,
     .on_node = plain_expr_node,
-    .on_vp_special = plain_expr_vp_special
+    .on_vp_special = vo_special_none
   };
   return vo_walk_run(c, &cfg, node, c);
 }
@@ -6970,17 +6733,7 @@ static void emit_hash_key_value(Compiler *c, int key, TyKind kt, Buf *b) {
   }
   else emit_expr(c, key, b);
 }
-/* 1 when `kwh` is a keyword list made only of `**` spreads (`m(**a, **b)`).
-   Such a list may be empty at run time, and an empty spread passes no
-   argument at all (`m(1, **{})` is `m(1)`). */
-int kwh_only_spreads(const NodeTable *nt, int kwh) {
-  if (kwh < 0 || nt_kind(nt, kwh) != NK_KeywordHashNode) return 0;
-  int en = 0; const int *el = nt_arr(nt, kwh, "elements", &en);
-  if (en == 0) return 0;
-  for (int e = 0; e < en; e++)
-    if (nt_kind(nt, el[e]) != NK_AssocSplatNode) return 0;
-  return 1;
-}
+/* kwh_only_spreads is defined in node_table.c. */
 /* Walk a String `<<` chain (`(s << a) << b`) down to its base, peeling
    parens. Stores in *chain an array (the caller's to free) of each link's
    argument, outermost first, of any length: a chain the walk stopped short
@@ -7041,45 +6794,8 @@ const char *bigint_arith_fn(const char *op) {
   if (sp_streq(op, "^"))  return "sp_bigint_xor";
   return NULL;
 }
-/* True if any user exception subclass overrides #message or #to_s, so the
-   default exception message/to_s path must dispatch to the user method rather
-   than reporting the stored message (which defaults to the class name). Only
-   an override reachability kept counts: the dispatcher has an arm for no
-   other (cplan_exc_text_hook). */
-int exc_has_user_msg_override(Compiler *c) {
-  for (int i = 0; i < c->nclasses; i++) {
-    if (!class_is_exc_subclass(c, i) && !class_is_exc_reopen(c, i)) continue;
-    for (int k = 0; k < 2; k++) {
-      if (cplan_exc_text_hook(c, i, k).mi >= 0) return 1;
-    }
-  }
-  return 0;
-}
-
-/* Does an exception class of the program's, or its reopening of a builtin
-   one, define #inspect (sp_user_exc_inspect)? */
-int exc_has_user_inspect(Compiler *c) {
-  for (int i = 0; i < c->nclasses; i++)
-    if ((class_is_exc_subclass(c, i) || class_is_exc_reopen(c, i)) && cplan_exc_inspect_hook(c, i).mi >= 0) return 1;
-  return 0;
-}
-
-/* An override that answers something other than a String: Exception#message
-   is #to_s, so such a class carries a non-string value out of #message and the
-   result must reach its caller in a box (#3868). This applies equally to a
-   builtin exception reopened by the program. */
-int exc_has_nonstring_msg_override(Compiler *c) {
-  for (int i = 0; i < c->nclasses; i++) {
-    if (!class_is_exc_subclass(c, i) && !class_is_exc_reopen(c, i)) continue;
-    for (int k = 0; k < 2; k++) {
-      int mi = cplan_method_target(c, -1, i, k ? "to_s" : "message", 0, NULL);
-      if (mi < 0) continue;
-      TyKind rk = (TyKind)c->scopes[mi].ret;
-      if (rk != TY_STRING && rk != TY_UNKNOWN) return 1;
-    }
-  }
-  return 0;
-}
+/* exc_has_user_msg_override, exc_has_user_inspect, and
+   exc_has_nonstring_msg_override are defined in call_plan.c. */
 
 /* The class an index-taking Array method was handed instead of an index, or
    NULL when the argument can serve as one. Ruby converts a Float through
@@ -7648,7 +7364,7 @@ const char *iv_c(const char *name) {
    program (the scale test's codegen leg). Once analysis has settled the
    scopes (g_scopes_settled, set by codegen_program), the answers for all of
    them come from one backward pass, kept until the scope count changes. */
-int g_scopes_settled = 0;
+/* g_scopes_settled is defined in compiler.c. */
 typedef struct { const char *name; int class_id, is_cm, used, any, d1, multi; } ShadowKey;
 static unsigned shadow_hash(const char *nm, int cls, int cm) {
   return sp_strhash(nm) ^ ((unsigned)cls * 2654435761u) ^ (unsigned)cm;
@@ -7890,22 +7606,9 @@ int typed_array_src_held(Compiler *c, int node) {
   if (node < 0) return 0;
   return read_is_held(c, node) || nt_kind(c->nt, node) == NK_ArrayNode;
 }
-/* The proc-form clone of scope `s`, or -1. Made in analyze (make_yield_proc_forms):
-   a second scope on the same class holding an independently typed copy of the
-   body whose yields answer poly, linked from `s` (Scope.pf_clone). */
-int scope_proc_form_of(Compiler *c, int s) {
-  if (s < 0 || s >= c->nscopes) return -1;
-  Scope *sc = &c->scopes[s];
-  return sc->yields ? comp_scope_pf_clone(c, sc) : -1;
-}
-/* The scope whose function a call of method mi with no block runs where the call is not spliced in (a runtime
-   hook's dispatch switch): mi, or a yielding one's proc-form clone, which has the function and takes the block as its
-   last parameter; -1 for a yielding one with no clone written out. */
-int scope_unspliced_fn(Compiler *c, int mi) {
-  if (mi < 0 || mi >= c->nscopes || !c->scopes[mi].yields) return mi;
-  int pf = scope_proc_form_of(c, mi);
-  return pf >= 0 && proc_form_live(c, pf) ? pf : -1;
-}
+/* scope_proc_form_of and scope_uses_ivars are defined in compiler.c;
+   scope_unspliced_fn, proc_form_live, scope_written, scope_entry_unwritten,
+   scope_needs_proc_form, and scope_has_callable_symbol are in call_plan.c. */
 /* See codegen_internal.h. */
 const char *bsub_op_fn(Compiler *c, const char *op, const char *pf) {
   static const char *const T[][2] = {
@@ -7931,88 +7634,6 @@ int bsub_op_call(Compiler *c, int id, const char *name) {
     if (ro < 0 || ml.def_class != ro) return 1;
   }
   return 0;
-}
-/* Is proc form `s` one some call can reach? The poly dispatch that names it
-   is emitted after the reachability pass, so the clone's own flag cannot say;
-   but its source method is reached by name wherever a call could take the
-   clone, and a source nothing calls leaves the clone dead, with callees the
-   pass rightly left out: emitted anyway, it named functions that were never
-   written (#5117). */
-int proc_form_live(Compiler *c, int s) {
-  Scope *pf = &c->scopes[s];
-  if (pf->pf_unrun) return 0;   /* (no call runs it: pf_settle_blk_cell_clones) */
-  if (!pf->is_proc_form || pf->reachable) return 1;
-  int si = proc_form_source(c, s);
-  /* A block capture or recursive yield can turn the source into a
-     callable function after cloning. Calls then use that function
-     directly (scope_proc_form_of), including a forwarded block. */
-  /* (but a prepend's or an include's copy, `__prep <n> m` or `__inc <n> m`: the super of the method in front of it
-     names the clone, emit_super_shadow) */
-  if (si < 0 || (c->scopes[si].reachable && (c->scopes[si].yields || c->scopes[si].shadow != SHADOW_NONE))) return 1;
-  /* A version entry made for the arguments of some calls has no clone of its
-     own and runs the one of the entry of its name (pf_by_name): a call it
-     answers names that clone though nothing reaches the entry it was made
-     from. */
-  const Scope *src = &c->scopes[si];
-  /* (a method a prepend's or an include's copy of its name may stand in front of, a late include's among them, whose
-     copy is made after the call was planned: the copy's clone hands the block on by its super, emit_super_shadow) */
-  if (src->reachable && src->name)
-    for (int i = 0; i < c->nshadow_copies; i++) {
-      const Scope *x = &c->scopes[c->shadow_copies[i]];
-      if (x->reachable && x->shadow_user && sp_streq(x->shadow_user, src->name)) return 1;
-    }
-  if (src->entry && src->name)
-    for (int e = an_scopes_named_first(c, src->name); e >= 0; e = an_scopes_named_next(c, src->name, e))
-      if (c->scopes[e].entry && c->scopes[e].reachable && c->scopes[e].pf_by_name && comp_scope_pf_clone(c, &c->scopes[e]) == s) return 1;
-  return 0;
-}
-/* Does the C write scope s out: kept by reachability, or a proc-form clone emission writes (proc_form_live)? Code in
-   no scope, a file's top level, is written. The one answer of every reader that asks whether the C has a scope's body:
-   a call in a body it does not write calls nothing, and a cell only such a body reads is read by none. Not
-   Scope.unwritten, which marks a method the compiler wrote and the program did not (super_behind): such a method may
-   well be written. */
-int scope_written(Compiler *c, const Scope *s) {
-  return !s || s->reachable || (s->is_proc_form && proc_form_live(c, (int)(s - c->scopes)));
-}
-/* Is s a version entry the C does not write (scope_written): one no call binds. The plan makes the entries before it
-   knows which a call binds, so such an entry runs nothing: its arms call nothing, its name's method-edit row is its
-   method's, and its cell reads are read by none but a Method's maker that captures it. A method the C does not write
-   is no such entry: an undef by a run-time name still takes it away, and the readers that count its calls keep them,
-   as they keep any code's of the program's. */
-int scope_entry_unwritten(Compiler *c, const Scope *s) {
-  return s && s->entry != ENTRY_NONE && !scope_written(c, s);
-}
-int scope_needs_proc_form(Compiler *c, int s) {
-  int pf = scope_proc_form_of(c, s);
-  return pf >= 0 && proc_form_live(c, pf);   /* a clone that is not emitted is not called */
-}
-/* A module whose instance methods a TOP-LEVEL `include` makes callable: the
-   bare-call path emits a direct call to the module's own function, so that
-   function has to exist even though including the module into a class also
-   copied it away (#3795). */
-/* Whether method `mi`'s own body reads or writes an instance variable, in any
-   form: a multiple-assignment target and `&&=` included. The top-level
-   include path asks it twice, to inline and to refuse, and the two lists it
-   replaced drifted apart once already. */
-int scope_uses_ivars(Compiler *c, int mi) {
-  const NodeTable *nt = c->nt;
-  for (int nid = 0; nid < nt->count; nid++) {
-    if (c->nscope[nid] != mi) continue;
-    switch (nt_kind(nt, nid)) {
-      case NK_InstanceVariableReadNode: case NK_InstanceVariableWriteNode:
-      case NK_InstanceVariableOperatorWriteNode: case NK_InstanceVariableOrWriteNode:
-      case NK_InstanceVariableAndWriteNode: case NK_InstanceVariableTargetNode:
-        return 1;
-      default: break;
-    }
-  }
-  return 0;
-}
-
-int scope_has_callable_symbol(Compiler *c, int s) {
-  if (s < 0 || s >= c->nscopes) return 0;
-  Scope *sc = &c->scopes[s];
-  return comp_scope_may_run(c, s) && !sc->yields && !scope_is_shadowed(c, s);
 }
 /* What a keyword flag's value says at compile time: 1 for a literal Ruby
    treats as true (true, a number, a String, a Symbol, a container -- any
@@ -8090,6 +7711,9 @@ static int tmc_includes(const Compiler *c, int k, int mod) {
       int nsure = csure && mx[i].applied && !mx[i].cond && !mx[i].may && !mx[i].unplaced;
       /* (a builtin class's reopening that may not run: the class is there either way) */
       if (nsure && c->classes[cur].name && is_builtin_reopen_name(c->classes[cur].name) && elab_point_may((Compiler *)c, mx[i].node))
+        nsure = 0;
+      /* (Object's include that a question may run ahead of: its ancestry cell tells) */
+      if (nsure && cur == comp_core_class((Compiler *)c, CORE_OBJECT) && mx[i].node >= 0 && nt_int(c->nt, mx[i].node, "mixin_anc_cell", 0))
         nsure = 0;
       if (x == mod) {
         if (nsure) { definite = 1; break; }
@@ -8927,21 +8551,7 @@ void emit_arity_check(Buf *b, const char *given, int min, int max, const char *k
   if (kw && kw[0]) buf_printf(b, "\"%s\")", kw);
   else buf_puts(b, "NULL)");
 }
-/* Does method (or block) scope `m` say `**nil`? It refuses any keyword --
-   CRuby's "no keywords accepted", ahead of its count -- where a method
-   declaring no keyword parameter would take them as a positional Hash. */
-int scope_refuses_keywords(Compiler *c, const Scope *m) {
-  /* A `def w(...)` the __fwd_N model binds (a yielding parent reached by
-     `super(...)` or `new(...)`) hands every keyword on to its target, which
-     refuses them when it says `**nil`: the forwarder refuses them for it,
-     as its synthesized keyword params would carry them nowhere. */
-  for (int hops = 0; m && m->fwd_target1 > 0 && hops < 32; hops++) m = &c->scopes[m->fwd_target1 - 1];
-  if (!m || m->def_node < 0) return 0;
-  int pn = nt_ref(c->nt, m->def_node, "parameters");
-  if (pn >= 0 && nt_kind(c->nt, pn) == NK_BlockParametersNode) pn = nt_ref(c->nt, pn, "parameters");
-  int kr = pn >= 0 ? nt_ref(c->nt, pn, "keyword_rest") : -1;
-  return kr >= 0 && nt_kind(c->nt, kr) == NK_NoKeywordsParameterNode;
-}
+/* scope_refuses_keywords is defined in compiler.c. */
 
 /* ---- The keyword ArgumentErrors, one builder beside the arity one ----
    CRuby names the keywords a call gets wrong in one message each way
@@ -8953,15 +8563,7 @@ int scope_refuses_keywords(Compiler *c, const Scope *m) {
 void kw_error_message(char *out, size_t n, const char *kind, int count, const char *names) {
   snprintf(out, n, "%s keyword%s: %s", kind, count > 1 ? "s" : "", names);
 }
-/* Is the Symbol key of element `at` of the n keyword elements ELS given again by a later one? (the last one stands) */
-int kw_key_again(const NodeTable *nt, const int *els, int at, int n) {
-  const char *kn = nt_str(nt, nt_ref(nt, els[at], "key"), "value");
-  for (int i = at + 1; kn && i < n; i++) {
-    int key = nt_kind(nt, els[i]) == NK_AssocNode ? nt_ref(nt, els[i], "key") : -1;
-    if (key >= 0 && nt_kind(nt, key) == NK_SymbolNode && sp_streq(nt_str(nt, key, "value"), kn)) return 1;
-  }
-  return 0;
-}
+/* kw_key_again is defined in node_table.c. */
 /* Appends one name, already inspected, to such a list. */
 void kw_names_add(char *list, size_t n, int *count, const char *inspected) {
   size_t l = strlen(list);
@@ -10550,7 +10152,16 @@ static void cp_process_read_node(Compiler *c, const int *par, int id, CpLeafInde
     int dyn = par_id >= 0 && (!nt_is_const_ref_kind(nt_kind(nt, par_id)) ||
                               const_path_on_class_value(c, id, repr_as_ty(c, par_id)));
     if (dyn || (!hit && const_node_class_index(c, id) < 0))
-      cp_mark_leaf_live(lix, nt_str(nt, id, "name"), pruned, wl, wl_tail);
+    {
+      const char *leaf = nt_str(nt, id, "name");
+      cp_mark_leaf_live(lix, leaf, pruned, wl, wl_tail);
+      static const char *const tails[] = { "_sp_of", "_sp_on" };   /* (vpw_aside's) */
+      for (int i = 0; i < 2 && leaf; i++) {
+        char k[300];
+        snprintf(k, sizeof k, "%s%s", leaf, tails[i]);
+        cp_mark_leaf_live(lix, k, pruned, wl, wl_tail);
+      }
+    }
   }
   else if (!hit && const_node_class_index(c, id) < 0) {
     const char *nm = nt_str(nt, id, "name");
