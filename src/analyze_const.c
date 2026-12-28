@@ -533,9 +533,6 @@ typedef struct { int call, owner; const char *leaf; } CrCall;
 static int cr_name_cmp(const void *a, const void *b) {
   return strcmp(((const CrName *)a)->leaf, ((const CrName *)b)->leaf);
 }
-static int cr_str_cmp(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
 static CrName *cr_find(CrName *names, int nn, const char *leaf) {
   CrName key = { .leaf = leaf };
   return bsearch(&key, names, (size_t)nn, sizeof *names, cr_name_cmp);
@@ -637,7 +634,7 @@ static void an_const_removals(Compiler *c) {
     SP_VEC_ENSURE(supers, scap, nsup + 1, 8);
     supers[nsup++] = const_key_leaf(sn);
   }
-  if (nsup) qsort(supers, (size_t)nsup, sizeof *supers, cr_str_cmp);
+  if (nsup) qsort(supers, (size_t)nsup, sizeof *supers, sp_str_ptr_cmp);
   int known = cr_uses(c, names, nn);
   for (int i = 0; i < ncalls && known; i++) {
     int owner = calls[i].owner;
@@ -648,7 +645,7 @@ static void an_const_removals(Compiler *c) {
     if (owner >= 0 && !comp_class_is_module(c, &c->classes[owner])) {
       const char *on = class_ruby_name(c, owner);
       const char *ol = on ? const_key_leaf(on) : NULL;
-      if (any_super || (nsup && (!ol || bsearch(&ol, supers, (size_t)nsup, sizeof *supers, cr_str_cmp)))) continue;
+      if (any_super || (nsup && (!ol || bsearch(&ol, supers, (size_t)nsup, sizeof *supers, sp_str_ptr_cmp)))) continue;
     }
     c->consts[at].const_early = 1;
     c->consts[at].const_removed = 1;
@@ -954,6 +951,27 @@ static int header_in_deferred_body(Compiler *c, int node) {
   }
   return 0;
 }
+/* May the header node raise ahead of making its class, with the program going on after it: does it name a superclass
+   the program's own condition may leave unmade (`class Kid < Base`, Base autoloaded or opened under an if), under a
+   begin with a rescue in its file, or in a file another one loads? */
+static int header_super_may_raise(Compiler *c, int node) {
+  static int depth;
+  const NodeTable *nt = c->nt;
+  int sup = node >= 0 && nt_kind(nt, node) == NK_ClassNode ? nt_ref(nt, node, "superclass") : -1;
+  if (sup < 0 || !nt_is_const_ref_kind(nt_kind(nt, sup)) || depth >= 16) return 0;
+  const int *par = comp_parent_map(c);
+  int caught = 0;
+  for (int p = par[node]; p >= 0 && !caught; p = par[p]) {
+    NodeKind k = nt_kind(nt, p);
+    caught = k == NK_RescueModifierNode || (k == NK_BeginNode && nt_ref(nt, p, "rescue_clause") >= 0) ||
+             (k == NK_ProgramNode && p != nt_root(nt, 0));
+  }
+  if (!caught) return 0;
+  depth++;
+  int may = an_class_needs_presence(c, const_node_class_index(c, sup));
+  depth--;
+  return may;
+}
 int an_class_needs_presence(Compiler *c, int ci) {
   if (ci < 0 || ci >= c->nclasses) return 0;
   /* A builtin already exists; a later header only reopens it. */
@@ -971,6 +989,7 @@ int an_class_needs_presence(Compiler *c, int ci) {
   if (node >= 0 && nt_kind(c->nt, node) == NK_ConstantWriteNode && (class_def_record(c->nt, node) >= 0 || elab_point_may(c, node))) return 1;
   if (node >= 0 && nt_is_class_or_mod_kind(nt_kind(c->nt, node)) && header_under_branch(c, node)) return 1;
   if (node >= 0 && nt_is_class_or_mod_kind(nt_kind(c->nt, node)) && header_in_deferred_body(c, node)) return 1;
+  if (header_super_may_raise(c, node)) return 1;
   return c->classes[ci].path_ns || header_in_unplaced_file(c, ci);
 }
 /* A class of the program's own that only plain headers (`class K`, `module
@@ -1090,7 +1109,7 @@ static int class_presence_at(Compiler *c, int id, int ci, int plain, int program
        method or a proc made before it), or after one that may not have run
        (under a condition), asks its flag */
     LoadPoint rp = elab_point_from(c, id);
-    return rp.region >= 0 && (elab_point_may(c, def) || header_in_block(c, def) || elab_cmp(rp, elab_point_of(c, def)) != PROG_AFTER) ? ci + 1 : 0;
+    return rp.region >= 0 && (elab_point_may(c, def) || header_in_block(c, def) || header_super_may_raise(c, def) || elab_cmp(rp, elab_point_of(c, def)) != PROG_AFTER) ? ci + 1 : 0;
   }
   /* a read the record places after the write completes reads the class,
      unless the write may not have run (under a condition, in a file loaded

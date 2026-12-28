@@ -419,6 +419,10 @@ int cplan_missing_value_method(Compiler *c, int id, TyKind rt, const char *name)
    the final one (a `public :sym` that follows does not count)? Not where the
    record cannot tell it. */
 int cplan_reopen_def_public(Compiler *c, int site, int mi, const char *sym);
+/* How does public_method capture id close sym on a value of class cls, whose def of it is mi? SP_VIS_PRIVATE or
+   SP_VIS_PROTECTED where the table's answer is the run's, CP_CLOSED_RUN where only the cells tell it (a word or a def
+   that may not have run), 0 where it is public. */
+int cplan_capture_arm_closed(Compiler *c, int id, int cls, int mi, const char *sym);
 /* Visibility of a program definition or declaration on this builtin's
    lookup path at the capture, or -1 for no known override. */
 int cplan_capture_builtin_vis(Compiler *c, int site, const char *cls, const char *sym);
@@ -789,9 +793,11 @@ int cplan_is_entry_call(const Compiler *c, int id);
 int cplan_builtin_entry(const Compiler *c, int id, const char *name, BuiltinEntry *out);
 
 /* The fallback of a program dispatch can spread a source splat at
-   zero, one or two arguments. Keep those shapes local to the site. */
+   zero, one or two arguments. Keep those shapes local to the site.
+   kw: the written keywords after the splat (spread_written_keywords), which each
+   shape keeps as its last argument, or -1. */
 typedef struct {
-  int call, recv, block, lo, hi, el[2], args[3];
+  int call, recv, block, kw, lo, hi, el[2], args[3];
   const char *name;
   TyKind result[3];
 } BuiltinSpread;
@@ -799,6 +805,8 @@ void cplan_record_spread(Compiler *c, BuiltinSpread spread);
 BuiltinSpread *cplan_spread_at(Compiler *c, int index); /* analysis writer */
 const BuiltinSpread *cplan_spread(const Compiler *c, int id);
 BuiltinSpread an_spread_operands(Compiler *c, int id);
+int spread_written_keywords(const NodeTable *nt, int id);
+int spread_keywords_count(const char *name);
 
 /* Results of the builtin side of a call that also reaches program
    methods. Analysis records the unjoined answers before codegen. A view
@@ -2857,7 +2865,8 @@ int cplan_root_closed(Compiler *c, int id, int *vis);
 int cplan_root_word_closed(Compiler *c, int id);
 /* The program's classes whose instances refuse call id, on a boxed explicit receiver, though they have no method of the
    name but the builtin's: one a `private :name` word of the class (or of one above it) closed, or one it undefined
-   (gone[i] 1), where the word surely ran before the call. Into out[0..cap), their number. The builtin arms of such a
+   (gone[i] 1), where the word surely ran before the call; and the builtins the program opened with such an undef.
+   Into out[0..cap), their number. The builtin arms of such a
    call answer by the value and ask no class (emit_boxed_word_refusal). */
 int cplan_boxed_word_classes(Compiler *c, int id, int *out, char *gone, int cap);
 /* The same with mm_aside set: a method_missing of the program's does not leave the call alone, as the split that
@@ -3060,6 +3069,12 @@ int cplan_undef_at(Compiler *c, int id, int cls, const char *name);
    def (an own list's ask); for an instance side, every method of the chain (none is left behind it), as the record
    proves at the call. 0 where it has not, or the record cannot tell. */
 int cplan_removed_at(Compiler *c, int id, int cls, unsigned side, const char *name);
+/* Has a remove_method taken a builtin's own method from class cls, which the program opened, where call id runs? The def
+   it takes stood in the builtin's place (`class String; def b = 6; remove_method :b; end`), so nothing answers the name,
+   unless a class or module above the builtin has one too (Array#first, Enumerable's). As the record proves. */
+int cplan_builtin_removed(Compiler *c, int id, int cls, const char *name);
+/* ...may one, or an undef, take the method `name` from some class, anywhere in the run (the cheap gate before it)? */
+int cplan_builtin_may_remove(Compiler *c, const char *name);
 /* The method a module Object includes (or the top level includes) answers name with, as the plan reads its copies
    (comp_object_include_method, asked inside the plan's bracket); -1 for none. */
 int cplan_object_include_method(Compiler *c, const char *name);
@@ -3380,6 +3395,8 @@ KernelFn cplan_kernel_block_given(Compiler *c, int id, int iec, int emc);
 /* The same where the call stands in the tree, with no emission to ask of: the
    typing folds a `block_given?` arm away where this is KF_ALL, as the emitter does. */
 KernelFn cplan_kernel_block_given_in_tree(Compiler *c, int id);
+/* Does node id itself call or send `name` (not a method the language or a builtin calls for it)? */
+int cplan_node_calls(Compiler *c, int id, const char *name);
 /* Does a bare output call `id` (puts, print, p, pp, printf, warn, putc) reach
    Kernel rather than a method on self's chain, an undef, a top-level def, or
    an Object/main mixin? */
@@ -3776,6 +3793,9 @@ void cplan_send_arity_free(CplanSendArity *p);
    SP_VIS_PUBLIC. Caller frees. */
 typedef struct { int cls, singleton, mi, expected, vis; } CplanSendTarget;
 CplanSendTarget *cplan_send_arity_targets(Compiler *c, int id, const CplanSendArity *p, const char *name, int *n);
+/* Whether a dynamic send's receiver may be an OpenStruct whose missing-member
+   dispatch should run before raising NoMethodError. */
+int cplan_send_may_ostruct(Compiler *c, int recv);
 
 /* Guard cell numbers gating class `ci`'s singleton-ancestry membership in
    module `mod` via method-body `extend`: returns 0 if `ci` (or a superclass)
@@ -4145,6 +4165,23 @@ typedef struct { int cls; const char *name; int ans; } CplanLaterWord;
 int cplan_query_later_words(Compiler *c, int id, int ci, int mask, CplanLaterWord **out);
 /* Is class method `nm` of class cls a module's alias, bound to the class's copy (alias_sg 2)? */
 int cplan_module_alias_bound(const Compiler *c, int cls, const char *nm);
+/* The initialize a `super` from the initialize of exception class `ci` reaches
+   among reopened builtin exception classes, or -1. */
+int exc_super_reopen_initialize(Compiler *c, int ci);
+/* Exception-only readers (`tag`, `reason`, `exit_value`) when no program method
+   or `method_missing` shares the name. */
+int exc_own_acc(Compiler *c, const char *name);
+/* True if any reachable user exception subclass or reopen overrides #message /
+   #to_s, #inspect, or returns a non-String from #message / #to_s. */
+int exc_has_user_msg_override(Compiler *c);
+int exc_has_user_inspect(Compiler *c);
+int exc_has_nonstring_msg_override(Compiler *c);
+/* 1 when class `cid` or an ancestor unconditionally includes/prepends `mod`. */
+int class_includes_module(Compiler *c, int cid, int mod);
+/* Reopened builtin-primitive class predicate and cached class-id lists. */
+int class_is_prim_reopen(Compiler *c, int k);
+const int *comp_prim_reopen_classes(Compiler *c, int *n);
+const int *comp_exc_subclasses(Compiler *c, int *n);
 /* Is class method `nm` of class cls (its own alone with own) defined only by defs that never run: each written in
    the body of a top-level method nothing calls, with no alias or accessor of the name. A list made after the
    analysis leaves such a name out, which no version cell of it says is live */
@@ -4439,6 +4476,9 @@ int conv_takes_no_args(Compiler *c, int mi);
    raises for a parameter that has none, and checks what it answers? Where that is known to be a Hash and there is no
    parameter, it is called where it stands. */
 int cplan_hash_conv_at_run(Compiler *c, int mi);
+/* Does Kernel#Hash (call id) of argument arg, of type at, which has no #to_hash of its own class's, reach the program's
+   at the roots (a reopened Object's)? Not for nil and a Hash, which it answers first. */
+int cplan_hash_conv_roots(Compiler *c, int id, int arg, TyKind at);
 int conv_takes_one_arg(Compiler *c, int mi);
 /* A conversion can also reach a generated attribute reader. Its
    resolved attribute name and owner identify the field to read. */
@@ -4549,6 +4589,9 @@ int cplan_nil_guard_reads_once(const NodeTable *nt, int grecv);
 
 /* The binding of native class nk's method name that takes any arguments, all of them :rest; NULL for none */
 const NativeMethod *cplan_native_all_rest(const Compiler *c, int nk, const char *name);
+/* Do a call's splat arguments and keywords (kwh, -1 for none) go to a native class's bindings as one list? Keywords
+   do as its last element, a Hash, where the one splat is the last positional: the dispatch holds that list. */
+int cplan_native_splat_listed(const NodeTable *nt, const int *argv, int pos_argc, int kwh);
 /* Is call id Kernel's print of a splat to $stdout (kernel_out), which writes through the write of an instance of
    class k (emit_poly_builtin_default) and calls no print it has? A native class with the native write prints itself. */
 int cplan_kernel_print_writes(Compiler *c, int id, const char *name, int k);
@@ -4582,4 +4625,7 @@ int any_class_defines(Compiler *c, const char *qm);
 /* Does the program give a Hash a default block anywhere (`Hash.new { }`,
    `default_proc=`)? Only such a Hash runs code on a missing key. */
 int prog_has_hash_default_block(Compiler *c);
+/* Is Kernel's function uname one a super reaches by its bare call: not one that reads its caller's frame, which the
+   method's is not, nor one an emitter of its own iterates but loop and catch, which take the method's block */
+int kernel_fn_super_path(const char *uname);
 #endif
