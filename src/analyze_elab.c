@@ -3607,10 +3607,7 @@ static int lr_scg_const_arg(Compiler *c, int node, int *core) {
   int sc; const int *sv = nt_call_args(nt, node, &sc);
   if (sc != 1 || nt_kind(nt, sv[0]) != NK_SymbolNode) return LR_UNKNOWN_CLASS;
   const char *sym = nt_str(nt, sv[0], "value");
-  const char *name = !sym ? NULL
-                   : !strncmp(sym, "__spinel_cg_", 12) ? sym + 12
-                   : !strncmp(sym, "__spinel_cgp_", 13) ? sym + 13
-                   : !strncmp(sym, "__spinel_cgi_", 13) ? sym + 13 : NULL;
+  const char *name = scg_getter_const(sym);
   if (!name || !*name) return LR_UNKNOWN_CLASS;
   int pc = lr_class_ref_at(c, rcv, NULL);
   if (pc < LR_MAIN) return LR_UNKNOWN_CLASS;
@@ -6060,6 +6057,20 @@ static int lr_cells_settle(Compiler *c, int cls, int sg, const char *nm, LoadPoi
     if (ev[i].v->kind == LR_REMOVE || ev[i].v->unplaced || ev[i].v->absent) return 0;
   return 1;
 }
+static int lr_ready(Compiler *c, LoadPoint p);
+/* ...does every version of nm the chain of cls holds, each one the load places, run after p at every run? */
+static int lr_versions_after(Compiler *c, int cls, int sg, const char *nm, LoadPoint p) {
+  ElabVersion ev[LR_BODY_VERSIONS];
+  int n = p.region < 0 || !lr_ready(c, p) ? 0 : lr_chain_versions(c, cls, sg, nm, ev, LR_BODY_VERSIONS);
+  /* (Kernel's own defs are hoisted to where a bare call finds them: not all of them are on its chain) */
+  if (n <= 0 || n > LR_BODY_VERSIONS || (cls >= 0 && cls == lr_core(c->lrec, CORE_KERNEL)) || !lr_chain_whole(c, cls, sg, nm, p)) return 0;
+  for (int i = 0; i < n; i++)
+    /* (a dispatcher stands for the defs of the name it was made of, those ahead of p among them) */
+    if (ev[i].v->kind >= LR_UNDEF || ev[i].v->unplaced || ev[i].v->absent || ev[i].v->body || ev[i].v->node < 0 ||
+        nt_int(c->nt, ev[i].v->node, "cond_dispatch", 0) || nt_int(c->nt, ev[i].v->node, "cond_lone_disp", 0) ||
+        elab_cmp(elab_point_of(c, ev[i].v->node), p) != PROG_AFTER) return 0;
+  return 1;
+}
 /* ...whether nm is a method of cls (side sg) where a word runs at p: 1 surely, -1 surely not, 0 not known, LR_HAS_CELL where the
    versions a method's body makes of it may or may not have run and each has the version cell that tells (lr_cells_settle) */
 static int lr_has_state(Compiler *c, int cls, int sg, const char *nm, LoadPoint p, int depth) {
@@ -6095,12 +6106,13 @@ static int lr_has_state(Compiler *c, int cls, int sg, const char *nm, LoadPoint 
   /* (not known to have it: the record cannot say a conditional entry or an include ran, a chain it does not hold to its
      end, a Struct's or Data's member, an entry no point places or a method body's, which run when they run; the reach
      stops there and the names from there on keep the answer they have without the word) */
-  if ((o != ELAB_NO && bs != -1) || !lr_chain_closed(c, cls)) return 0;
-  if (nonbody) return 0;   /* (a def after the word, an undef, a removal, one no point places: the program's own entries answer the name) */
+  int after = nonbody && bs == 2 && lr_versions_after(c, cls, sg, nm, p);   /* (whatever the search says of a def that may not run) */
+  if ((o != ELAB_NO && bs != -1 && !after) || !lr_chain_closed(c, cls)) return 0;
+  if (nonbody && !after) return 0;   /* (an undef, a removal, one no point places: the program's own entries answer the name) */
   if (sg ? cplan_class_builtin_has(c, cls, nm) : builtin_id_has_instance_method(class_builtin_parent(c, cls), nm)) return 1;
   /* (missing for sure where no method of the name is made anywhere, a method body's definer or another class's among them,
      or where every body's version of it first runs after the word) */
-  return bs == -1 || !lr_named(c, nm) ? -1 : 0;
+  return after || bs == -1 || !lr_named(c, nm) ? -1 : 0;
 }
 static int lr_has_at(Compiler *c, int cls, int sg, const char *nm, LoadPoint p, int depth) {
   return lr_has_state(c, cls, sg, nm, p, depth) == 1;
@@ -29201,9 +29213,7 @@ static int lr_feat_const_mixin(const NodeTable *nt, int node, const char **name)
   if (ac == 1 && !*name && nt_kind(nt, av[0]) == NK_CallNode && nt_ref(nt, av[0], "block") < 0 && nt_ref(nt, av[0], "arguments") < 0) {
     const char *hn = nt_str(nt, av[0], "name");
     int hr = nt_ref(nt, av[0], "receiver");
-    if (hn && (hr < 0 || nt_kind(nt, hr) == NK_SelfNode))
-      *name = !strncmp(hn, "__spinel_cg_", 12) ? hn + 12
-              : !strncmp(hn, "__spinel_cgp_", 13) || !strncmp(hn, "__spinel_cgi_", 13) ? hn + 13 : NULL;
+    if (hr < 0 || nt_kind(nt, hr) == NK_SelfNode) *name = scg_getter_const(hn);
   }
   return *name ? av[0] : -1;
 }
@@ -29546,9 +29556,7 @@ static const char *lr_cmod_def_read(const NodeTable *nt, int d, const char **eva
     /* (the call of its helper by now: desugar_self_const_get) */
     const char *hn = nt_str(nt, tv[0], "name");
     int hr = nt_ref(nt, tv[0], "receiver");
-    if (hn && (hr < 0 || nt_kind(nt, hr) == NK_SelfNode))
-      got = !strncmp(hn, "__spinel_cg_", 12) ? hn + 12
-            : !strncmp(hn, "__spinel_cgp_", 13) || !strncmp(hn, "__spinel_cgi_", 13) ? hn + 13 : NULL;
+    if (hr < 0 || nt_kind(nt, hr) == NK_SelfNode) got = scg_getter_const(hn);
   }
   if (!got || !sp_streq(got, name)) return NULL;
   const int *ev = es >= 0 ? nt_arr(nt, es, "body", &m) : NULL;
@@ -37010,6 +37018,25 @@ int elab_closed_early(Compiler *c, int cls, const char *name) {
     words++;
   }
   return words > 0;
+}
+/* See analyze.h. */
+int elab_closing_words_late(Compiler *c, int k, const char *name, int cls) {
+  LoadRecord *r = c->lrec;
+  const LrHist *h = r && r->recorded && name ? lr_hist(r, k, 0, name, 0) : NULL;
+  int nd = 0;
+  const int *ds = comp_descendants(c, cls, &nd);
+  for (int j = 0; h && j < h->n; j++) {
+    const LrDef *v = &h->v[j];
+    if (v->kind != LR_UNDEF && v->kind != LR_VIS) continue;
+    if (v->unplaced || v->body) return 1;
+    LoadPoint p = elab_point_of(c, v->node);
+    if (p.region < 0) return 1;
+    for (int sg = 0; sg < 2; sg++) {
+      if (elab_class_live_at(c, cls, sg, p)) return 1;
+      for (int d = 0; d < nd; d++) if (elab_class_live_at(c, ds[d], sg, p)) return 1;
+    }
+  }
+  return 0;
 }
 /* An aliased constructor can create an object before the first
    construction lr_rta recognizes. Use the statements' run counts as
