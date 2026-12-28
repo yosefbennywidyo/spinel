@@ -1513,6 +1513,11 @@ sp_String *sp_sym_to_s_new(sp_sym id)
   return s;
 }
 
+/* Is v an object of BasicObject's, or of a class under it, that has no to_s? */
+int sp_poly_lacks_to_s(sp_RbVal v) {
+  if (v.tag != SP_TAG_OBJ || (v.cls_id < 0 && v.cls_id != SP_BUILTIN_BASIC_OBJECT)) return 0;
+  return sp_blank_slate_fn ? sp_blank_slate_fn(v.cls_id, "to_s") : v.cls_id == SP_BUILTIN_BASIC_OBJECT;
+}
 /* Object#to_s when a user override returns a non-String. */
 const char *sp_obj_to_s_fallback(sp_RbVal v)
 {
@@ -1714,8 +1719,10 @@ static const char *sp_poly_to_s_impl(sp_RbVal v, size_t *length)
             if (sp_is_exc_subclass_cls(v.cls_id))
               return sp_display_counted_bytes(sp_exc_message((volatile struct sp_Exception_s *)v.v.p), length);
             if (v.v.p == sp_main_obj) return SPL("main");
+            if (sp_poly_lacks_to_s(v)) sp_raise_poly_nomethod("to_s", v);
             return sp_obj_to_s_fallback(v);
           }
+          if (sp_poly_lacks_to_s(v)) sp_raise_poly_nomethod("to_s", v);
           /* a builtin container kind with no explicit arm above (the hash
              variants): to_s is its inspect */
           if (sp_poly_is_hash_kind(v.cls_id)) return sp_poly_inspect_builtin(v);   /* (not a subclass's own inspect) */
@@ -19692,6 +19699,15 @@ sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src) {
   return h;
 }
 #undef SP_HASH_CONV_KEEP_DEFAULT
+sp_PolyPolyHash *sp_PolyPolyHash_lift(sp_RbVal v) {
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_POLY_POLY_HASH) return (sp_PolyPolyHash *)v.v.p;
+  if (v.tag == SP_TAG_NIL || !v.v.p || !sp_poly_is_hash_kind(v.cls_id)) return NULL;
+  SP_GC_ROOT_RBVAL(v);
+  sp_PolyPolyHash *h = sp_PolyPolyHash_from_poly(v); SP_GC_ROOT(h);
+  if (sp_poly_hash_ident(v)) { h->ident = TRUE; if (h->len > 0) sp_PolyPolyHash_rehash(h); }
+  sp_bivar_copy(v, sp_box_obj(h, SP_BUILTIN_POLY_POLY_HASH));
+  return h;
+}
 
 sp_bool sp_poly_equal(sp_RbVal a, sp_RbVal b) {
   a = sp_arr_res(a); b = sp_arr_res(b);
@@ -23640,6 +23656,12 @@ sp_Enumerator *sp_enum_bad_gsub(sp_RbVal src, sp_RbVal pat, const char *meth) {
   sp_Enumerator *e = sp_Enumerator_new_gen(sp_bad_gsub_gen, cap, sp_box_nil());
   SP_GC_ROOT(e);
   return sp_enum_set_insp(e, src, meth, 1, pat);
+}
+/* The pattern of a scan with a block: a Regexp or a String, or one its to_str gives; TypeError for anything else */
+sp_RbVal sp_scan_pattern(sp_RbVal pat) {
+  pat = sp_poly_pattern_conv(pat);
+  if (!(pat.tag == SP_TAG_OBJ && pat.cls_id == SP_BUILTIN_REGEX) && !sp_rbval_is_string(pat)) sp_scan_bad_pattern(pat);
+  return pat;
 }
 sp_StrArray *sp_scan_boxed(const char *s, sp_RbVal pat) {
   if (sp_poly_pattern_converts(pat)) { SP_GC_ROOT_STR(s); pat = sp_poly_pattern_conv(pat); }

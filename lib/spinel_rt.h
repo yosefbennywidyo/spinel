@@ -2062,9 +2062,11 @@ static inline sp_bool sp_poly_responds_builtin(sp_RbVal v, const char *m) { retu
    library's are the caller's to leave out. recv.method(:m) raises
    NameError on a 1. */
 sp_bool sp_poly_lacks_builtin_method(sp_RbVal v, const char *m);
-/* `$stdout = v`: nil has no write method */
+/* `$stdout = v`: nil has no write method, nor an object whose class had it taken away */
 static SP_O0_INLINE SP_UNUSED sp_RbVal sp_std_port_ck(sp_RbVal v, const char *g) {
   if (v.tag == SP_TAG_NIL) sp_raise_cls("TypeError", sp_sprintf("%s must have write method, NilClass given", g));
+  if (v.tag == SP_TAG_OBJ && v.cls_id >= 0 && v.v.p && sp_user_write_hook && !sp_user_write_hook(v, 0, NULL))
+    sp_raise_cls("TypeError", sp_sprintf("%s must have write method, %s given", g, sp_poly_class_name(v)));
   return v;
 }
 static SP_O0_INLINE SP_UNUSED sp_File *sp_std_port_io_ck(sp_File *f, const char *g) {
@@ -3339,6 +3341,7 @@ static inline sp_RbVal sp_poly_check_str_box(sp_RbVal v) {
   if (sp_root_conv_fn && v.tag != SP_TAG_CLASS && sp_root_conv(v, 1, &r)) return r;
   return sp_box_nil();
 }
+int sp_poly_lacks_to_s(sp_RbVal v);   /* lib/sp_poly_cold.c */
 static inline sp_RbVal sp_kernel_string_to_s_result(sp_RbVal v, sp_RbVal s) {
   SP_GC_ROOT_RBVAL(s);
   if (!sp_strface_b_box(s))
@@ -3350,6 +3353,9 @@ static inline sp_RbVal sp_kernel_string(sp_RbVal v) {
   SP_GC_ROOT_RBVAL(v);
   sp_RbVal s = sp_poly_check_str_box(v);
   if (!sp_poly_nil_p(s)) return s;
+  /* (a class with a method_missing has a text there, although it has no to_s) */
+  if (v.tag == SP_TAG_OBJ && sp_poly_lacks_to_s(v) && !sp_user_display_box(v, 0, &s))
+    sp_raise_cls("TypeError", sp_sprintf("can't convert %s into String", sp_poly_class_name(v)));
   return sp_kernel_string_to_s_result(v, sp_poly_to_s_box(v));
 }
 static SP_INLINE const char *sp_poly_check_str(sp_RbVal v) {
@@ -8823,6 +8829,7 @@ sp_bool sp_poly_match_p_at_arg(sp_RbVal subject, mrb_regexp_pattern *pattern, sp
    the start of s, anything else is a String prefix or CRuby's TypeError */
 sp_bool sp_str_start_with_boxed(const char *s, sp_RbVal pat);
 sp_bool sp_poly_str_affix(sp_RbVal recv, sp_bool prefix, sp_int n, const sp_RbVal *args);
+sp_RbVal sp_scan_pattern(sp_RbVal pat);
 sp_StrArray *sp_scan_boxed(const char *s, sp_RbVal pat);
 sp_PolyArray *sp_scan_boxed_poly(const char *s, sp_RbVal pat);
 sp_PolyArray *sp_PolyArray_from_float_array(sp_FloatArray *a);
@@ -9737,6 +9744,8 @@ sp_RbVal sp_poly_get_str(sp_RbVal v, const char *key);
 sp_StrPolyHash *sp_StrPolyHash_from_poly(sp_RbVal src);
 sp_SymPolyHash *sp_SymPolyHash_from_poly(sp_RbVal src);
 sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src);
+/* v, a new Hash nothing else holds (or nil), as the general Hash: its identity mode and instance variables kept */
+sp_PolyPolyHash *sp_PolyPolyHash_lift(sp_RbVal v);
 /* A poly `each` receiver that is no collection has no `each` at all, which is
    CRuby's NoMethodError. Iterating it zero times instead answered the receiver
    silently, and the chain carried on: `5.each { }.size` printed 8, Integer#size
@@ -9779,11 +9788,12 @@ static sp_PolyArray *sp_enum_finite_items(sp_RbVal v);   /* fwd: a finite materi
 /* An Integer Range in a box is walked by index (sp_poly_arr_len_ex,
    sp_poly_each_elem) rather than as its materialized items: an endless one
    stops where a block breaks out, and a long one takes no Array. One with
-   a step or a Float end is walked as its items. */
+   a step or a finite Float end is walked as its items; one that ends at
+   Float::INFINITY has no last item, so it is walked as an endless one. */
 static SP_O0_INLINE sp_bool sp_poly_range_walks(sp_RbVal v) {
   if (!(v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_RANGE && v.v.p)) return 0;
   sp_Range *r = (sp_Range *)v.v.p;
-  return !r->nobeg && r->step == 0 && !r->fe;
+  return !r->nobeg && r->step == 0 && (!r->fe || r->noend);
 }
 sp_RbVal sp_dir_each_enumerator(sp_Dir *dir);
 /* The walker of a generator or endless Enumerator; nil for anything else
@@ -14543,6 +14553,7 @@ sp_Enumerator *sp_enum_with_src(sp_Enumerator *e, sp_RbVal src, const char *meth
 sp_Enumerator *sp_enum_as_gen(sp_Enumerator *e);
 /* the call a generator stands for, for its #inspect (sp_Enumerator.insp_meth) */
 sp_Enumerator *sp_enum_set_insp(sp_Enumerator *e, sp_RbVal src, const char *meth, sp_int nargs, sp_RbVal arg);
+sp_Enumerator *sp_enum_over(sp_Enumerator *e, sp_RbVal v);
 int sp_poly_no_pattern(sp_RbVal pat);
 const char *sp_str_byte_needle(const char *s, sp_int pos, int reverse, sp_RbVal needle);
 extern int sp_array_own_to_int;
@@ -15275,8 +15286,10 @@ SP_TLS sp_Proc *_sp_proc_blk;
 static SP_TLS void *_sp_ie_self;
 static SP_TLS sp_RbVal _sp_ie_rself;
 static SP_TLS sp_bool _sp_ie_rself_on;
+/* (set by sp_ie_bind_class below; any other binding clears it) */
+static SP_TLS sp_bool _sp_ie_class_on;
 static inline sp_Proc *sp_ie_bind(sp_Proc *p, sp_RbVal self) {
-  if (p->ie_cls == -1) { _sp_ie_rself = self; _sp_ie_rself_on = 1; }
+  if (p->ie_cls == -1) { _sp_ie_rself = self; _sp_ie_rself_on = 1; _sp_ie_class_on = 0; }
   /* (a literal that reads no self runs alike on any) */
   else if (p->ie_cls == -3) return p;
   /* a literal marked to run on one class reads its self as that class's
@@ -15287,6 +15300,22 @@ static inline sp_Proc *sp_ie_bind(sp_Proc *p, sp_RbVal self) {
     _sp_ie_self = self.v.p;
   else if (p->ie_cls) sp_raise_cls("NotImplementedError", "instance_exec of a proc whose self spinel cannot rebind");
   return p;
+}
+/* A Proc a class_eval, module_eval, class_exec or module_exec runs: bound
+   as sp_ie_bind binds. A compiled literal runs alike under either (its
+   defs are placed at compile time). The Proc of a host (ie_cls -1,
+   sp_proc_new) asks sp_ie_class_take as it enters, ahead of sp_ie_rself:
+   a def its block runs is then the class's own method, where under an
+   instance_eval it is the class's singleton's. */
+static inline sp_Proc *sp_ie_bind_class(sp_Proc *p, sp_RbVal self) {
+  sp_ie_bind(p, self);
+  if (p->ie_cls == -1) _sp_ie_class_on = 1;
+  return p;
+}
+static inline sp_bool sp_ie_class_take(void) {
+  sp_bool r = _sp_ie_rself_on && _sp_ie_class_on;
+  _sp_ie_class_on = 0;
+  return r;
 }
 /* A Proc a define_method runs as its body: bound as sp_ie_bind binds, and
    run as a lambda (strict count, no auto-splat, `return` leaves the body).
