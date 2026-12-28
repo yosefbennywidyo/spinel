@@ -4388,7 +4388,7 @@ typedef struct {
   const char *name;
   unsigned char has_def, reads_self, is_public, is_private, def_public, sub_public, late_public, seen_def, blocked, ie_called, captured,
                 cmethod_named, inst_named, late_called, foreign_called, self_via,
-                uses_ivar, sent, cond_def;
+                uses_ivar, sent, cond_def, hidden;   /* hidden: a def that goes to Object calls it, and a class has its own */
 } TpoEntry;
 
 /* The entries by name, each at the index it was added at (desugar_top_public_object's one list, cleared as it
@@ -4468,6 +4468,21 @@ static int tpo_subtree_reads_self(const NodeTable *nt, int id, const TpoEntry *e
   return 0;
 }
 
+/* Is node p what makes the defs in it another class's than Object: a class or module body, `class << x`, or the block of
+   a Struct.new, Class.new, Module.new, Data.define, class_eval (not Object's own) or instance_eval? */
+static int tpo_holds_defs(const NodeTable *nt, const int *par, int p) {
+  static const char *const makers[] = { "Struct", "Class", "Module", NULL }, *const roots[] = { "Object", "Kernel", "BasicObject", NULL };
+  NodeKind k = nt_kind(nt, p);
+  if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return 1;
+  int call = k == NK_BlockNode ? par[p] : -1;
+  if (call < 0 || nt_kind(nt, call) != NK_CallNode || nt_ref(nt, call, "block") != p) return 0;
+  const char *cn = nt_str(nt, call, "name");
+  int r = nt_ref(nt, call, "receiver");
+  if (is_instance_eval_family(cn)) return 1;
+  if (is_class_eval_family(cn)) return r < 0 || !nt_is_const_ref_kind(nt_kind(nt, r)) || !str_in(nt_str(nt, r, "name"), roots);
+  const char *rn = r >= 0 && nt_is_const_ref_kind(nt_kind(nt, r)) ? nt_str(nt, r, "name") : NULL;
+  return rn && cn && (sp_streq(cn, "new") ? str_in(rn, makers) : sp_streq(cn, "define") && sp_streq(rn, "Data"));
+}
 static void tpo_scan_class_body(const NodeTable *nt, int id, TpoEntry **ents, int *nent, int *cap) {
   if (id < 0) return;
   NodeKind k = nt_kind(nt, id);
@@ -4498,6 +4513,15 @@ static void tpo_scan_expr(const NodeTable *nt, int id, int in_def, TpoEntry **en
   if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) {
     tpo_scan_class_body(nt, nt_ref(nt, id, "body"), ents, nent, cap);
     return;
+  }
+  /* (nor are the defs in the block of a Class.new or an A.class_eval top-level ones; one in an instance_eval's may be
+     main's own) */
+  if (k == NK_BlockNode) {
+    const int *par = nt_parents((NodeTable *)nt);
+    if (tpo_holds_defs(nt, par, id) && !is_instance_eval_family(nt_str(nt, par[id], "name")) && nt_ref(nt, par[id], "receiver") >= 0) {
+      tpo_scan_class_body(nt, nt_ref(nt, id, "body"), ents, nent, cap);
+      return;
+    }
   }
   if (k == NK_DefNode) {
     if (!in_def && nt_ref(nt, id, "receiver") < 0) {
@@ -4822,6 +4846,7 @@ static int tpo_wrap_in_object(NodeTable *nt, int st, int bare_def, int sect) {
 static int tpo_should_promote(const TpoEntry *e) {
   if (!e || !e->has_def || e->blocked) return 0;
   if (builtin_object_method_known(e->name) || is_kernel_module_function(e->name)) return 0;
+  if (e->hidden) return 1;
   if (e->uses_ivar)
     return e->captured || e->late_called || e->sent || (e->self_via && e->foreign_called);
   return (e->is_public && (e->reads_self || e->late_public)) ||
@@ -4880,11 +4905,9 @@ static int tpo_call_foreign(const NodeTable *nt, const int *par, int id, const T
     }
     if (k == NK_DefNode) {
       /* (a method of a class or module: its self is that one's) */
-      for (int q = par[p]; q >= 0; q = par[q]) {
-        NodeKind qk = nt_kind(nt, q);
-        if (qk == NK_ClassNode || qk == NK_ModuleNode || qk == NK_SingletonClassNode) return 1;
-      }
-      if (nt_ref(nt, p, "receiver") >= 0) return 0;   /* (main's own `def self.m`: main) */
+      for (int q = par[p]; q >= 0; q = par[q]) if (tpo_holds_defs(nt, par, q)) return 1;
+      int dr = nt_ref(nt, p, "receiver");
+      if (dr >= 0) return nt_kind(nt, nt_def_receiver(nt, dr)) != NK_SelfNode;   /* (main's own `def self.m`: main) */
       int ei = tpo_find((TpoEntry *)ents, nent, nt_str(nt, p, "name"));
       return ei >= 0 && ents[ei].foreign_called && ents[ei].self_via;
     }
@@ -4925,7 +4948,7 @@ static int tpo_top_def_of(const NodeTable *nt, const int *par, int id) {
   int d = -1;
   for (int p = par[id]; p >= 0; p = par[p]) {
     NodeKind k = nt_kind(nt, p);
-    if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return -1;
+    if (tpo_holds_defs(nt, par, p)) return -1;
     if (k == NK_DefNode && d < 0) d = p;
   }
   return d >= 0 && nt_ref(nt, d, "receiver") < 0 ? d : -1;
@@ -4990,6 +5013,34 @@ static int tpo_call_of_mixin(const NodeTable *nt, const int *par, int id, const 
   }
   return 0;
 }
+/* The top-level defs' names that a class or module has a method of by another way than a `def m` in its body: a class
+   method, or a name an attribute, a define_method, an alias or a Struct's member gives by a Symbol or a String */
+static void tpo_add_class_names(const NodeTable *nt, const TpoEntry *ents, int nent, ANameHash *names) {
+  static const char *const words[] = { "attr", "attr_reader", "attr_writer", "attr_accessor", "define_method", "define_singleton_method",
+                                       "alias_method", "def_delegator", "def_delegators", "def_instance_delegator",
+                                       "def_instance_delegators", "new", "define", NULL };
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    const char *dn = nt_str(nt, d, "name");
+    if (dn && nt_ref(nt, d, "receiver") >= 0 && tpo_find(ents, nent, dn) >= 0) anh_add(names, dn);
+  }
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) {
+    const char *an = nt_str(nt, nt_ref(nt, a, "new_name"), "value");
+    if (an && tpo_find(ents, nent, an) >= 0) anh_add(names, an);
+  }
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    const char *cn = nt_str(nt, id, "name");
+    if (!cn || !str_in(cn, words)) continue;
+    int r = nt_ref(nt, id, "receiver"), n = 0;
+    if (sp_streq(cn, "new") && (r < 0 || !nt_str_is(nt, r, "name", "Struct"))) continue;
+    if (sp_streq(cn, "define") && (r < 0 || !nt_str_is(nt, r, "name", "Data"))) continue;
+    const int *av = nt_call_args(nt, id, &n);
+    for (int i = 0; i < n; i++) {
+      const char *v = nt_kind(nt, av[i]) == NK_SymbolNode ? nt_str(nt, av[i], "value") :
+                      nt_kind(nt, av[i]) == NK_StringNode ? nt_str(nt, av[i], "content") : NULL;
+      if (v && tpo_find(ents, nent, v) >= 0) anh_add(names, v);
+    }
+  }
+}
 static void tpo_mark_foreign_calls(Compiler *c, TpoEntry *ents, int nent) {
   const NodeTable *nt = c->nt;
   const int *par = nt_parents((NodeTable *)nt);
@@ -5000,13 +5051,11 @@ static void tpo_mark_foreign_calls(Compiler *c, TpoEntry *ents, int nent) {
     const char *dn = nt_str(nt, d, "name");
     if (dn && tpo_top_def_of(nt, par, d) < 0 && nt_ref(nt, d, "receiver") < 0) {
       int in_cls = 0;
-      for (int q = par[d]; q >= 0 && !in_cls; q = par[q]) {
-        NodeKind qk = nt_kind(nt, q);
-        in_cls = qk == NK_ClassNode || qk == NK_ModuleNode || qk == NK_SingletonClassNode;
-      }
+      for (int q = par[d]; q >= 0 && !in_cls; q = par[q]) in_cls = tpo_holds_defs(nt, par, q);
       if (in_cls) anh_add(&class_names, dn);
     }
   }
+  tpo_add_class_names(nt, ents, nent, &class_names);
   ANameHash bare_names; memset(&bare_names, 0, sizeof bare_names);
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     const char *cn = nt_str(nt, id, "name");
@@ -5016,10 +5065,7 @@ static void tpo_mark_foreign_calls(Compiler *c, TpoEntry *ents, int nent) {
   NT_FOREACH_KIND(nt, NK_DefNode, d) {
     if (nt_ref(nt, d, "receiver") >= 0) continue;
     int in_cls = 0;
-    for (int q = par[d]; q >= 0 && !in_cls; q = par[q]) {
-      NodeKind qk = nt_kind(nt, q);
-      in_cls = qk == NK_ClassNode || qk == NK_ModuleNode || qk == NK_SingletonClassNode || qk == NK_DefNode;
-    }
+    for (int q = par[d]; q >= 0 && !in_cls; q = par[q]) in_cls = nt_kind(nt, q) == NK_DefNode || tpo_holds_defs(nt, par, q);
     int di = in_cls ? -1 : tpo_find(ents, nent, nt_str(nt, d, "name"));
     int ie = di >= 0 && !(tpo_optional_block_def(nt, d) && anh_has(&bare_names, nt_str(nt, d, "name")));
     if (di >= 0 && !ents[di].blocked &&
@@ -5027,7 +5073,6 @@ static void tpo_mark_foreign_calls(Compiler *c, TpoEntry *ents, int nent) {
          tpo_strict_reads_self(nt, nt_ref(nt, d, "parameters"), &class_names, ie, ents, nent)))
       ents[di].self_via = 1;
   }
-  anh_free(&class_names);
   anh_free(&bare_names);
   for (int round = 0, more = 1; more && round < 16; round++) {
     more = 0;
@@ -5051,6 +5096,26 @@ static void tpo_mark_foreign_calls(Compiler *c, TpoEntry *ents, int nent) {
       if (tpo_call_foreign(nt, par, id, ents, nent)) { ents[ei].foreign_called = 1; more = 1; }
     }
   }
+  for (int k = 0; k < 2; k++) NT_FOREACH_KIND(nt, k ? NK_ForwardingSuperNode : NK_SuperNode, id) {
+    /* (a super in a class's method of the name reaches Object's) */
+    int d = id;
+    while (d >= 0 && nt_kind(nt, d) != NK_DefNode) d = par[d];
+    int ei = d >= 0 && tpo_top_def_of(nt, par, id) != d ? tpo_find(ents, nent, nt_str(nt, d, "name")) : -1;
+    if (ei >= 0 && ents[ei].self_via) ents[ei].foreign_called = 1;
+  }
+  /* (one def that goes to Object calls another on its own self, whose class may have one of the name ahead of
+     Object's: the call finds it as a method, not as main's function. What that one calls so reads self too, and is
+     foreign_called by the rounds above.) */
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    int recv = nt_ref(nt, id, "receiver");
+    if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) continue;
+    int ei = tpo_find(ents, nent, tpo_called_name(c, id));
+    if (ei < 0 || ents[ei].hidden || !ents[ei].has_def || !anh_has(&class_names, ents[ei].name)) continue;
+    int d = tpo_top_def_of(nt, par, id);
+    int di = d >= 0 ? tpo_find(ents, nent, nt_str(nt, d, "name")) : -1;
+    if (di >= 0 && di != ei && tpo_should_promote(&ents[di])) ents[ei].hidden = 1;
+  }
+  anh_free(&class_names);
 }
 /* A require runs its file once at the load site. Remember the bare
    declarations seen so far, but do not carry them to an unrelated root. */
@@ -32097,7 +32162,7 @@ int desugar_value_callable_forwards(Compiler *c) {
       int ccn = ty_is_array(crt) || ty_is_obj_array(crt) ? CORE_ARRAY : ty_is_hash(crt) ? CORE_HASH :
                 crt == TY_RANGE || crt == TY_FLOAT_RANGE || crt == TY_STR_RANGE || crt == TY_TIME_RANGE ||
                 crt == TY_OBJ_RANGE ? CORE_RANGE : -1;
-      if (crt != TY_POLY && !(ccn >= 0 && an_reopen_owner(c, id, ccn) < 0) && prog_may_own_name(nt, name, -1)) continue;
+      if (crt != TY_POLY && !cplan_builtin_call(c, id) && !(ccn >= 0 && an_reopen_owner(c, id, ccn) < 0) && prog_may_own_name(nt, name, -1)) continue;
     }
     int cmp_nilable = !fi.anon && fi.ct == TY_POLY && cmp_name;
     if (cmp_nilable) fi.hoist = 0;
@@ -44564,6 +44629,39 @@ static int enum_def_supers(const NodeTable *nt, int n) {
     if (enum_def_supers(nt, ch)) return 1;
   return 0;
 }
+/* Adds to *out the builtin Enumerable names a class body of the program defines where the class is opened more than
+   once, if some class of the program names Array or Hash its superclass; answers whether there is one */
+static int bi_reopened_defs(Compiler *c, int n0, const unsigned char *skip, ANameHash *out) {
+  const NodeTable *nt = c->nt;
+  int on_core = 0, any = 0;
+  ANameHash once = {0}, twice = {0};
+  NT_FOREACH_KIND(nt, NK_ClassNode, k) {
+    if (k >= n0 || skip[k]) continue;
+    int cp = nt_ref(nt, k, "constant_path"), sc = nt_ref(nt, k, "superclass");
+    const char *cn = cp >= 0 ? nt_str(nt, cp, "name") : NULL, *sn = sc >= 0 && nt_is_const_ref_kind(nt_kind(nt, sc)) ? nt_str(nt, sc, "name") : NULL;
+    on_core |= sn && (sp_streq(sn, "Array") || sp_streq(sn, "Hash"));
+    if (!cn || is_builtin_reopen(cn)) continue;
+    if (!anh_has(&once, cn)) anh_add(&once, cn);
+    else if (!anh_has(&twice, cn)) anh_add(&twice, cn);
+  }
+  if (on_core) {
+    const int *par = comp_parent_map(c);
+    NT_FOREACH_KIND(nt, NK_DefNode, d) {
+      if (d >= n0 || skip[d] || nt_ref(nt, d, "receiver") >= 0) continue;
+      int k = par[d];
+      while (k >= 0 && nt_kind(nt, k) != NK_ClassNode && nt_kind(nt, k) != NK_ModuleNode && nt_kind(nt, k) != NK_DefNode) k = par[k];
+      int cp = k >= 0 && nt_kind(nt, k) == NK_ClassNode ? nt_ref(nt, k, "constant_path") : -1;
+      const char *cn = cp >= 0 ? nt_str(nt, cp, "name") : NULL, *v = nt_str(nt, d, "name");
+      const LowerRow *al = v && builtin_enum_name_index(v) < 0 ? lower_row_named(LR_ENUM_NAME, v) : NULL;
+      if (al) v = al->target;
+      if (!cn || !v || !anh_has(&twice, cn) || builtin_enum_name_index(v) < 0) continue;
+      any = 1;
+      if (!anh_has(out, v)) anh_add(out, v);
+    }
+  }
+  anh_free(&once); anh_free(&twice);
+  return any;
+}
 
 int desugar_builtins(Compiler *c) {
   g_enum_reopen_late = enum_reopen_is_late(c->nt);
@@ -44862,10 +44960,13 @@ int desugar_builtins(Compiler *c) {
       else if (v && sp_streq(v, "with_object")) v = "each_with_object";
       if (v && builtin_enum_name_index(v) >= 0 && !anh_has(&spelled, v)) anh_add(&spelled, v);
     }
-  if (late)
+  /* (and a name a class of the program defines as it is reopened, where one stands on Array or Hash: until that def
+     has run, its version entry's else arm is the builtin's, a call the plan makes, ver_named_else) */
+  int reopened = bi_reopened_defs(c, own_lo, in_generic, &spelled);
+  if (late || reopened)
     for (int bi = 0; bi < sp_builtin_enum_names_n; bi++) {
       if (gdef[bi] < 0 || g_enum_send_copy[bi] >= 0) continue;
-      if (late == 1 && bi < nbuiltin && !anh_has(&spelled, sp_builtin_enum_names[bi])) continue;
+      if (late <= 1 && (bi < nbuiltin || !late) && !anh_has(&spelled, sp_builtin_enum_names[bi])) continue;
       int cbase = nt->count;
       int copy = nt_clone_subtree(nt, gdef[bi]);
       if (copy < 0) break;
@@ -48646,6 +48747,12 @@ static int bec_recv_eligible(Compiler *c, NodeTable *nt, int id, BecSite *s, Bec
         cplan_enum_may_undef(c, ci, qn, 1) && enum_call_runs_each_first(nt, id) &&
         cplan_enum_missing_each(c, id, ci))
       ok = 0;
+    /* (a call marked the builtin's on an Array subclass's object, whose class may have its own method of the name:
+       a super's, or a version entry's before the def has run) */
+    if (!ok && cplan_builtin_call(c, id) && !nt_int(nt, id, "enum_super", 0) && an_array_sub_answers(c, ci, qn)) {
+      ok = 1;
+      if (an_builtin_sub_own_each(c, ci, qn)) enum_copy_walks_elements(nt, (int)nt_int(nt, id, "enum_copy", -1), id);
+    }
     /* (a lowered super's call: of Enumerable's own method, or of the one a reopening of Enumerable has) */
     int sc = (int)nt_int(nt, id, "enum_copy", -1);
     if (!ok && nt_int(nt, id, "enum_super", 0) && cplan_builtin_call(c, id) &&
@@ -60716,12 +60823,16 @@ static void cn_host_body(Compiler *c, HostStep *h, int cls, int body) {
   host_splice(c, h, cls, body, 0, bn, NULL, NULL);
 }
 /* Is the Class.new or Module.new call `id` evaluated more than once: in a
-   method, a block, a lambda or a loop? */
-static int cn_site_repeats(const NodeTable *nt, const int *parent, int id) {
+   method, a block, a lambda, a loop, or, with `retried`, a begin that a
+   `retry` runs again? (A site that keeps one class for every evaluation,
+   class_new_static_repeat, is not marked for a retry: it may well run once,
+   and the mark refuses the program's other Class.new calls.) */
+static int cn_site_repeats(const NodeTable *nt, const int *parent, int id, int retried) {
   for (int p = parent[id]; p >= 0; p = parent[p]) {
     NodeKind pk = nt_kind(nt, p);
     if (nt_is_callable_kind(pk) ||
         nt_is_loop_kind(pk)) return 1;
+    if (retried && pk == NK_BeginNode && nt_subtree_has_kind(nt, p, NK_RetryNode)) return 1;
   }
   return 0;
 }
@@ -60736,7 +60847,7 @@ static int cn_site_repeats(const NodeTable *nt, const int *parent, int id) {
    cn_super_cores resolved before the pass edited the tree. */
 static int cn_rt_site_candidate(const NodeTable *nt, const int *parent, int id) {
   int par = parent[id];
-  if (!cn_site_repeats(nt, parent, id) || ct_in_walk_loop_block(nt, parent, id)) return 0;
+  if (!cn_site_repeats(nt, parent, id, 1) || ct_in_walk_loop_block(nt, parent, id)) return 0;
   return !(par >= 0 && nt_ref(nt, par, "value") == id &&
            (nt_kind(nt, par) == NK_ConstantWriteNode || nt_kind(nt, par) == NK_ConstantPathWriteNode));
 }
@@ -61664,7 +61775,7 @@ int desugar_class_new_blocks(Compiler *c, HostStep *h) {
     /* (a Struct.new or Data.define evaluated more than once keeps one class
        for every evaluation: register_rt_sites) */
     if (is_record_class_builder(rn, nm)) {
-      if (cn_site_repeats(nt, parent, id)) nt_node_set_int(nt, id, "class_new_static_repeat", 1);
+      if (cn_site_repeats(nt, parent, id, 0)) nt_node_set_int(nt, id, "class_new_static_repeat", 1);
       continue;
     }
     if (!is_new_name(nm)) continue;
@@ -61747,7 +61858,7 @@ int desugar_class_new_blocks(Compiler *c, HostStep *h) {
             if (hnm && sp_streq(hnm, wn)) { cw = 0; break; }
           }
       }
-      if (!rt && !cw && cn_site_repeats(nt, parent, id)) continue;
+      if (!rt && !cw && cn_site_repeats(nt, parent, id, 1)) continue;
       blk = fwd_new_node_like(nt, id, "BlockNode");
       if (blk < 0) continue;
       nt_node_set_ref(nt, id, "block", blk);
@@ -61797,7 +61908,7 @@ int desugar_class_new_blocks(Compiler *c, HostStep *h) {
     if (!reads_outer && par >= 0 && nt_ref(nt, par, "value") == id &&
         (nt_kind(nt, par) == NK_ConstantWriteNode || (!omitted && class_def_builder(nt, par) >= 0))) {
       if (nt_ref(nt, blk, "body") != body) nt_node_set_ref(nt, blk, "body", body);
-      if (!omitted && cn_site_repeats(nt, parent, id)) nt_node_set_int(nt, par, "class_new_static_repeat", 1);
+      if (!omitted && cn_site_repeats(nt, parent, id, 0)) nt_node_set_int(nt, par, "class_new_static_repeat", 1);
       cn_host_body(c, h, par, body);
       changed = 1;
       continue;
@@ -61846,7 +61957,7 @@ int desugar_class_new_blocks(Compiler *c, HostStep *h) {
         bare[nbare++].sup = sup_name ? sp_xstrdup(sup_name) : NULL;
       }
       /* (one class for every evaluation of a block: register_rt_sites) */
-      if (!rt && !omitted && cn_site_repeats(nt, parent, id)) nt_node_set_int(nt, cls, "class_new_static_repeat", 1);
+      if (!rt && !omitted && cn_site_repeats(nt, parent, id, 0)) nt_node_set_int(nt, cls, "class_new_static_repeat", 1);
       nt_node_set_int(nt, cls, "block_made_body", 1);
       rs = nt_arr(nt, host_st, "body", &rn2);
       int *out = sp_xmalloc(sizeof(int) * (size_t)(rn2 + 1));
@@ -86799,15 +86910,60 @@ buf_puts(&t, ")");
 static int lzv_call(const NodeTable *nt, int id) {
   return is_lazy_name(nt_str(nt, id, "name")) && nt_ref(nt, id, "block") < 0 && nt_ref(nt, id, "arguments") < 0 && !nt_safe_nav(nt, id);
 }
-/* Has the program a `lazy` of its own: a def, an attribute, a Struct's member? */
+/* The `lazy` of the program's own: 0 none, 1 a `def lazy`, whose super may be Enumerable's, 2 one of another kind: a
+   singleton method, an attribute, a Struct's member */
 static int lzv_own(const NodeTable *nt) {
-  NT_FOREACH_KIND(nt, NK_DefNode, d) if (is_lazy_name(nt_str(nt, d, "name")) && !nt_int(nt, d, "node_bi", 0)) return 1;
-  NT_FOREACH_KIND(nt, NK_SymbolNode, s) if (is_lazy_name(nt_str(nt, s, "value")) && !nt_int(nt, s, "node_bi", 0)) return 1;
-  return 0;
+  int own = 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) if (is_lazy_name(nt_str(nt, d, "name")) && !nt_int(nt, d, "node_bi", 0)) {
+    if (nt_ref(nt, d, "receiver") >= 0) return 2;
+    own = 1;
+  }
+  NT_FOREACH_KIND(nt, NK_SymbolNode, s) if (is_lazy_name(nt_str(nt, s, "value")) && !nt_int(nt, s, "node_bi", 0)) return 2;
+  return own;
+}
+/* With a `lazy` of the program's own, only a source surely no object of its class is asked for Enumerable's */
+static int lzv_plain_source(const NodeTable *nt, int id) {
+  int src = an_paren_tail(nt, nt_ref(nt, id, "receiver"));
+  NodeKind sk = src >= 0 ? nt_kind(nt, src) : NK_NONE;
+  return sk == NK_ArrayNode || sk == NK_RangeNode || sk == NK_HashNode || (sk == NK_CallNode && nt_str_is(nt, src, "name", "to_a"));
+}
+/* The supers at n, in a `def lazy` and not in a def in it, that pass no argument; bare: a bare super passes none */
+static int lzv_supers(const NodeTable *nt, int n, int bare, int *out, int got, int cap) {
+  if (n < 0) return got;
+  NodeKind k = nt_kind(nt, n);
+  if (k == NK_DefinedNode || k == NK_DefNode || class_def_opens_frame(nt, n)) return got;
+  if (nt_is_super_kind(k)) {
+    if (got < cap && (k == NK_SuperNode ? nt_ref(nt, n, "arguments") < 0 : bare) && nt_ref(nt, n, "block") < 0) out[got++] = n;
+    return got;
+  }
+  int ch;
+  for (NtChildIter it = nt_children(nt, n); nt_child_next(nt, &it, &ch); ) got = lzv_supers(nt, ch, bare, out, got, cap);
+  return got;
+}
+/* The supers of the program's `def lazy`s that may be Enumerable's. A module's method has a super for each class that
+   includes it, which may be another `def lazy`: only where it is the program's one. Nor is one of two defs' supers on
+   one line, which is how the first compile tells them (lazy_retry_note). */
+static int lzv_def_supers(const NodeTable *nt, int *out, int cap) {
+  int got = 0, defs = 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) defs += is_lazy_name(nt_str(nt, d, "name")) && !nt_int(nt, d, "node_bi", 0);
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    if (!is_lazy_name(nt_str(nt, d, "name")) || nt_int(nt, d, "node_bi", 0)) continue;
+    int p = nt_parents((NodeTable *)nt)[d], was = got, shared = 0;
+    while (p >= 0 && !nt_is_class_mod_def_kind(nt_kind(nt, p))) p = nt_parents((NodeTable *)nt)[p];
+    if (defs > 1 && p >= 0 && nt_kind(nt, p) != NK_ClassNode) continue;
+    got = lzv_supers(nt, nt_ref(nt, d, "body"), nt_ref(nt, d, "parameters") < 0, out, got, cap);
+    for (int i = was; i < got; i++) for (int k = 0; k < was; k++)
+      shared |= nt_int(nt, out[i], "node_line", 0) == nt_int(nt, out[k], "node_line", 0) &&
+                nt_int(nt, out[i], "node_file", 0) == nt_int(nt, out[k], "node_file", 0);
+    if (shared) return 0;
+  }
+  return got;
 }
 int lazy_program_calls(const NodeTable *nt) {
-  if (lzv_own(nt)) return 0;
-  NT_FOREACH_KIND(nt, NK_CallNode, id) if (lzv_call(nt, id)) return 1;
+  int own = lzv_own(nt), one;
+  if (own == 2) return 0;
+  if (own && lzv_def_supers(nt, &one, 1)) return 1;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) if (lzv_call(nt, id) && (!own || lzv_plain_source(nt, id))) return 1;
   return 0;
 }
 /* Does a call of Enumerable's written on the chain that starts at `lazy` call id force it where it stands? The loop
@@ -86840,7 +86996,8 @@ static int lzv_enumerator(const NodeTable *nt, int id) {
 }
 /* `def l = a.lazy.map { }` -> `def l = Enumerator::Lazy.__sp_of(a).map { }`, in the second compile of a program that
    holds a Lazy as a value: each chain that no call forces where it is written is an instance of the class of
-   builtins/enumerator_lazy.rb. (A program with a `lazy` of its own has no second compile, lazy_program_calls.) */
+   builtins/enumerator_lazy.rb. So is a super in a `def lazy` that the first compile found to be Enumerable's. (A
+   program with a `lazy` of another kind has no second compile, lazy_program_calls.) */
 int desugar_lazy_values(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n = 0, changed = 0;
@@ -86848,12 +87005,23 @@ int desugar_lazy_values(Compiler *c) {
   int *hold = sp_xmalloc(sizeof(int) * (size_t)(n + 1)), nh = 0;
   int base = nt->count;
   /* (where a method_missing may answer `lazy`, only a source written as a literal is known to be asked for a Lazy) */
-  int mm = 0;
+  int mm = 0, own = lzv_own(nt);
   NT_FOREACH_KIND(nt, NK_DefNode, d) if (nt_str_is(nt, d, "name", "method_missing") && !nt_int(nt, d, "node_bi", 0)) mm = 1;
   for (int i = 0; i < n; i++) if (lzv_call(nt, ids[i]) && !lzv_forced_in_place(nt, ids[i])) {
     int src = an_paren_tail(nt, nt_ref(nt, ids[i], "receiver"));
     NodeKind sk = nt_kind(nt, src);
-    if (!mm || sk == NK_ArrayNode || sk == NK_RangeNode || sk == NK_HashNode) hold[nh++] = ids[i];
+    if (own ? lzv_plain_source(nt, ids[i]) : !mm || sk == NK_ArrayNode || sk == NK_RangeNode || sk == NK_HashNode) hold[nh++] = ids[i];
+  }
+  int sup[32], ns = own == 1 ? lzv_def_supers(nt, sup, 32) : 0;
+  for (int i = 0; i < ns; i++) {
+    /* (one the first compile did not meet has a method of the program's to call) */
+    if (!lazy_retry_placed(nt_file_path(nt, (int)nt_int(nt, sup[i], "node_file", 0)), (int)nt_int(nt, sup[i], "node_line", 0))) continue;
+    int self = fwd_new_node_like(nt, sup[i], "SelfNode"), path = lzv_class(nt, sup[i]);
+    nt_node_reset(nt, sup[i], "CallNode");
+    nt_node_set_str(nt, sup[i], "name", "__sp_of");
+    nt_node_set_ref(nt, sup[i], "receiver", path);
+    nt_node_set_ref(nt, sup[i], "arguments", ast_args(nt, &self, 1));
+    changed = 1;
   }
   for (int i = 0; i < nh; i++) {
     int id = hold[i], src = nt_ref(nt, id, "receiver");

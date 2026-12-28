@@ -13670,7 +13670,7 @@ static int emit_poly_method_dispatch_n(Compiler *c, int id, const NodeTable *nt,
     buf_puts(b, "; ");
   }
   ptemps.kwh_tmp = emit_poly_callable_kwh_decl(c, name, &ps, &ptemps, &D.kw, b);
-  emit_poly_prearms_n(c, name, &ps, &ptemps, &D.kw, b);
+  emit_poly_prearms_n(c, id, name, &ps, &ptemps, &D.kw, b);
   int sv_csd2 = g_cg.fn.cls_tag_skip;
   emit_poly_prearms_n_blk(c, id, name, &ps, &ptemps, D.atmp, D.atmp_ty, &D.kw, D.htmp,
                           D.is_setter_val, D.splat_a, D.splat_last, D.stk, blk_tmp2, b);
@@ -35066,6 +35066,7 @@ static void emit_call_body_ordinary(Compiler *c, int id, Buf *b) {
     return;
   }
   if (emit_call_cls_value_untaken(c, id, b)) return;
+  if (is_lazy_name(name) && nt_int(nt, id, "enum_super", 0)) refuse_unfused_lazy(c, id, rt);
   unsupported(c, id, "call");
 }
 
