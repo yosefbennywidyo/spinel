@@ -19498,6 +19498,12 @@ static void emit_obj_to_str_bridge(Compiler *c, Buf *b) {
 }
 /* See codegen_internal.h. */
 int obj_root_display_scope(Compiler *c, int site, int k, int inspect) {
+  /* (a class below a builtin that answers the name ahead of Object, `class A < Array`, takes the builtin's) */
+  if (k >= 0 && builtin_id_below_object_answers(class_builtin_parent(c, k), inspect ? "inspect" : "to_s")) return -1;
+  return obj_root_display_reached(c, site, k, inspect);
+}
+/* See codegen_internal.h. */
+int obj_root_display_reached(Compiler *c, int site, int k, int inspect) {
   int oc = comp_core_class(c, CORE_OBJECT);
   if (oc < 0 || k == oc || k < 0 || comp_ty_value_obj(c, ty_object(k))) return -1;
   int def = -1;
@@ -23650,6 +23656,14 @@ static void emit_super_value(Compiler *c, int id, Buf *b) {
       snprintf(what, sizeof what, "super in a reopened %s method %s, which reaches Object's or Kernel's method of the name,", scn, uname);
       emit_super_unsupported(c, id, what, NULL, b);
       return;
+    }
+    /* (Enumerable's lazy: the second compile of a program that holds a Lazy answers it, desugar_lazy_values) */
+    if (is_lazy_name(uname) && !g_unsup.probe && s->class_id >= 0) {
+      int rec = 0;
+      for (int k = s->class_id, n = 0; k >= 0 && k < c->nclasses && n < c->nclasses && !rec; k = c->classes[k].parent, n++)
+        rec = c->classes[k].is_struct && !c->classes[k].is_data;
+      if (rec || comp_enum_reaches(c, s->class_id))
+        lazy_retry_note(g_diag.n, nt_file_path(c->nt, (int)nt_int(c->nt, id, "node_file", 0)), (int)nt_int(c->nt, id, "node_line", 0));
     }
     /* The raise never returns, so the trailing value only has to type-check
        in the slot. An UNRESOLVED super -- a module never included, so nothing

@@ -1502,6 +1502,10 @@ int display_method_scope(Compiler *c, int site, int cid, int want_inspect, int *
    parameters). Asked at node site, the displayed value, or -1 for the
    display dispatcher (emit_display_overrides), which no call stands behind. */
 int obj_root_display_scope(Compiler *c, int site, int k, int inspect);
+/* obj_root_display_scope, also for a class below a builtin that answers the
+   name first: the class's display goes past its own methods to Object's or
+   to that builtin's, so only the boxed render gives it */
+int obj_root_display_reached(Compiler *c, int site, int k, int inspect);
 const char *obj_str_cname(Compiler *c, int site, int cid, int want_inspect);
 int obj_str_undef(Compiler *c, int site, int cid, int want_inspect);
 void emit_nomethod_raise(Compiler *c, int obj, int argc, const int *argv, const char *name, const char *dflt, const char *same, Buf *b);
@@ -2385,6 +2389,7 @@ int emit_const_read_prefix(Compiler *c, int id, Buf *b);
 int emit_undefined_const_test(Compiler *c, int id, TyKind result, Buf *b);
 void emit_class_present(Compiler *c, int ci, Buf *b);
 void emit_const_read_open(Compiler *c, int id, const LocalVar *lv, Buf *b);
+int emit_scg_receiver_msg(Compiler *c, int id, const char *mn, Buf *b);
 void emit_const_read_close(Compiler *c, int id, const LocalVar *lv, Buf *b);
 int emit_const_class_call_wrap(Compiler *c, int id, Buf *b, void (*emit)(Compiler *, int, Buf *));
 int emit_const_recv_wrap(Compiler *c, int id, Buf *b);
