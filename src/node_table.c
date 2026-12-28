@@ -761,7 +761,6 @@ int *nt_parents_copy(const NodeTable *nt) {
   return parent;
 }
 
-static int par_int_cmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
 /* id's list `was` is `now` (already written): a list rewritten mostly keeps
    its entries, so only the ones it gained or lost move */
 static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int *now, int n) {
@@ -789,8 +788,8 @@ static void par_relist(NodeTable *nt, int id, const int *was, int wn, const int 
   int *w = o + wn;
   if (wn) memcpy(o, was, sizeof(int) * (size_t)wn);
   if (n) memcpy(w, now, sizeof(int) * (size_t)n);
-  if (wn > 1) qsort(o, (size_t)wn, sizeof(int), par_int_cmp);
-  if (n > 1) qsort(w, (size_t)n, sizeof(int), par_int_cmp);
+  if (wn > 1) qsort(o, (size_t)wn, sizeof(int), sp_int_cmp);
+  if (n > 1) qsort(w, (size_t)n, sizeof(int), sp_int_cmp);
   int i = 0, j = 0, nlost = 0;
   while (i < wn || j < n) {
     int v = i < wn && (j >= n || o[i] <= w[j]) ? o[i] : w[j], a = 0, b = 0;
@@ -1319,6 +1318,32 @@ void nt_put_file(NodeTable *nt, int fid, const char *path) {
   free(nt->files[fid]);
   nt->files[fid] = dup_n(path, strlen(path));
 }
+void nt_insert_file_slots(NodeTable *nt, int at, int count) {
+  if (!nt || at < 0 || count <= 0 || at >= nt->nfiles) return;
+  int old_n = nt->nfiles;
+  SP_VEC_ENSURE(nt->files, nt->cfiles, old_n + count, 8);
+  memmove(nt->files + at + count, nt->files + at, sizeof(char *) * (size_t)(old_n - at));
+  memset(nt->files + at, 0, sizeof(char *) * (size_t)count);
+  nt->nfiles = old_n + count;
+  if (at < nt->nfile_defers) {
+    int od = nt->nfile_defers;
+    SP_VEC_ENSURE(nt->file_defers, nt->cfile_defers, od + count, 8);
+    memmove(nt->file_defers + at + count, nt->file_defers + at, (size_t)(od - at));
+    memset(nt->file_defers + at, 0, (size_t)count);
+    nt->nfile_defers = od + count;
+  }
+  if (at < nt->nfile_tier) {
+    int ot = nt->nfile_tier;
+    SP_VEC_ENSURE(nt->file_tier, nt->cfile_tier, ot + count, 8);
+    memmove(nt->file_tier + at + count, nt->file_tier + at, (size_t)(ot - at));
+    memset(nt->file_tier + at, 0, (size_t)count);
+    nt->nfile_tier = ot + count;
+  }
+  for (int id = 0; id < nt->count; id++) {
+    long long nf = nt_int(nt, id, "node_file", -1);
+    if (nf >= at) nt_node_set_int(nt, id, "node_file", nf + count);
+  }
+}
 
 /* ---- the text form (--dump-ast) ---- */
 
@@ -1482,6 +1507,74 @@ void nt_dump(const NodeTable *nt, FILE *out) {
       fputc('\n', out);
     }
   }
+}
+
+/* Find the value node for keyword param named `kname` in a KeywordHashNode
+   `kwh`: the last one when the key is written twice, as CRuby binds it. */
+int kwh_lookup(const NodeTable *nt, int kwh, const char *kname) {
+  if (kwh < 0 || !kname) return -1;
+  int en = 0, v = -1;
+  const int *elems = nt_arr(nt, kwh, "elements", &en);
+  for (int e = 0; e < en; e++) {
+    int key = nt_ref(nt, elems[e], "key");
+    if (key < 0) continue;
+    NodeKind kk = nt_kind(nt, key);
+    const char *kn = (kk == NK_SymbolNode) ? nt_str(nt, key, "value") : NULL;
+    if (kn && sp_streq(kn, kname)) v = nt_ref(nt, elems[e], "value");
+  }
+  return v;
+}
+
+/* Does MatchData#named_captures(kwh) ask for String keys? Only when the
+   last symbolize_names: written is a literal false or nil (CRuby tests the
+   value with RTEST) and no `**` splat follows it in the hash, since a later
+   value binds the key again and wins: `(**opts, symbolize_names: false)`
+   is String keys, `(symbolize_names: false, **opts)` is read as Symbol keys
+   because opts may say true. A non-literal value is read as true, as it was
+   before the literal false arm (#3640): the key type is fixed at compile
+   time, so the analyzer (infer) and the codegen must agree, and both ask
+   here. */
+int kwh_named_captures_string_keys(const NodeTable *nt, int kwh) {
+  if (kwh < 0) return 0;
+  int en = 0, last = -1, splat_after = 0;
+  const int *elems = nt_arr(nt, kwh, "elements", &en);
+  for (int e = 0; e < en; e++) {
+    if (nt_kind(nt, elems[e]) == NK_AssocSplatNode) { if (last >= 0) splat_after = 1; continue; }
+    int key = nt_ref(nt, elems[e], "key");
+    if (key < 0 || nt_kind(nt, key) != NK_SymbolNode) continue;
+    const char *kn = nt_str(nt, key, "value");
+    if (kn && sp_streq(kn, "symbolize_names")) { last = nt_ref(nt, elems[e], "value"); splat_after = 0; }
+  }
+  if (last < 0 || splat_after) return 0;
+  NodeKind kvk = nt_kind(nt, last);
+  return kvk == NK_FalseNode || kvk == NK_NilNode;
+}
+
+/* 1 when `kwh` is a keyword list made only of `**` spreads (`m(**a, **b)`).
+   Such a list may be empty at run time, and an empty spread passes no
+   argument at all (`m(1, **{})` is `m(1)`). */
+int kwh_only_spreads(const NodeTable *nt, int kwh) {
+  if (kwh < 0 || nt_kind(nt, kwh) != NK_KeywordHashNode) return 0;
+  int en = 0; const int *el = nt_arr(nt, kwh, "elements", &en);
+  if (en == 0) return 0;
+  for (int e = 0; e < en; e++)
+    if (nt_kind(nt, el[e]) != NK_AssocSplatNode) return 0;
+  return 1;
+}
+
+/* True if the subtree at `id` reads a local variable named `name`. */
+int subtree_reads_local(const NodeTable *nt, int id, const char *name) {
+  if (id < 0 || !name) return 0;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_NONE) return 0;
+  if (k == NK_LocalVariableReadNode) {
+    const char *n = nt_str(nt, id, "name");
+    if (n && sp_streq(n, name)) return 1;
+  }
+  int ch;
+  for (NtChildIter ci = nt_children(nt, id); nt_child_next(nt, &ci, &ch); )
+    if (subtree_reads_local(nt, ch, name)) return 1;
+  return 0;
 }
 
 /* A walk that marks the nodes it collects begins: no mark an earlier one
@@ -1801,6 +1894,73 @@ int nt_str_freeze(NodeTable *nt, int n) {
 
 int nt_new_frozen_str_like(NodeTable *nt, int like, const char *s) {
   return nt_str_freeze(nt, nt_new_str_like(nt, like, s));
+}
+
+/* Is the Symbol key of element `at` of the n keyword elements ELS given again by a later one? (the last one stands) */
+int kw_key_again(const NodeTable *nt, const int *els, int at, int n) {
+  const char *kn = nt_str(nt, nt_ref(nt, els[at], "key"), "value");
+  for (int i = at + 1; kn && i < n; i++) {
+    int key = nt_kind(nt, els[i]) == NK_AssocNode ? nt_ref(nt, els[i], "key") : -1;
+    if (key >= 0 && nt_kind(nt, key) == NK_SymbolNode && sp_streq(nt_str(nt, key, "value"), kn)) return 1;
+  }
+  return 0;
+}
+
+/* Whether the subtree reads local `nm`, counting the read an operator,
+   `||=` or `&&=` write makes of its own target. */
+static int subtree_reads_local_nm(const NodeTable *nt, int id, const char *nm) {
+  if (id < 0) return 0;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_LocalVariableReadNode || k == NK_LocalVariableOperatorWriteNode ||
+      k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode) {
+    const char *n = nt_str(nt, id, "name");
+    if (n && sp_streq(n, nm)) return 1;
+  }
+  int nr = nt_num_refs(nt, id);
+  for (int i = 0; i < nr; i++)
+    if (subtree_reads_local_nm(nt, nt_ref_at(nt, id, i), nm)) return 1;
+  int na = nt_num_arrs(nt, id);
+  for (int i = 0; i < na; i++) {
+    int n = 0; const int *ids = nt_arr_at(nt, id, i, &n);
+    for (int j = 0; j < n; j++)
+      if (subtree_reads_local_nm(nt, ids[j], nm)) return 1;
+  }
+  return 0;
+}
+
+static int masgn_targets_local_nm(const NodeTable *nt, int id, const char *nm) {
+  if (id < 0) return 0;
+  NodeKind k = nt_kind(nt, id);
+  if (k == NK_LocalVariableTargetNode) return nt_str(nt, id, "name") && sp_streq(nt_str(nt, id, "name"), nm);
+  if (k == NK_SplatNode) return masgn_targets_local_nm(nt, nt_ref(nt, id, "expression"), nm);
+  if (k != NK_MultiWriteNode && k != NK_MultiTargetNode) return 0;
+  static const char *const sides[] = { "lefts", "rights" };
+  for (int s = 0; s < 2; s++) {
+    int n = 0; const int *ts = nt_arr(nt, id, sides[s], &n);
+    for (int i = 0; i < n; i++) if (masgn_targets_local_nm(nt, ts[i], nm)) return 1;
+  }
+  return masgn_targets_local_nm(nt, nt_ref(nt, id, "rest"), nm);
+}
+
+int stmts_read_local_first(const NodeTable *nt, int stmts, const char *nm) {
+  int bn = 0; const int *bb = stmts >= 0 ? nt_arr(nt, stmts, "body", &bn) : NULL;
+  for (int j = 0; j < bn; j++) {
+    if (nt_kind(nt, bb[j]) == NK_LocalVariableWriteNode && nt_str(nt, bb[j], "name") &&
+        sp_streq(nt_str(nt, bb[j], "name"), nm) &&
+        !subtree_reads_local_nm(nt, nt_ref(nt, bb[j], "value"), nm))
+      return 0;
+    if (nt_kind(nt, bb[j]) == NK_MultiWriteNode && masgn_targets_local_nm(nt, bb[j], nm) &&
+        !subtree_reads_local_nm(nt, bb[j], nm))
+      return 0;
+    if (nt_kind(nt, bb[j]) == NK_BeginNode && nt_ref(nt, bb[j], "rescue_clause") < 0 &&
+        nt_ref(nt, bb[j], "else_clause") < 0 && !subtree_reads_local_nm(nt, nt_ref(nt, bb[j], "ensure_clause"), nm)) {
+      int r = stmts_read_local_first(nt, nt_ref(nt, bb[j], "statements"), nm);
+      if (r >= 0) return r;
+      continue;
+    }
+    if (subtree_reads_local_nm(nt, bb[j], nm)) return 1;
+  }
+  return -1;
 }
 
 /* Turn an existing node INTO a node of another type, dropping every field it
@@ -3497,4 +3657,33 @@ static NtWalkAction nt_param_binds_cb(const NodeTable *nt, int id, int depth, vo
 
 int nt_param_binds(const NodeTable *nt, int id, const char *name) {
   return nt_walk_preorder(nt, id, nt_param_binds_cb, (void *)name);
+}
+
+/* Reconstruct the written constant path of a ConstantPathNode / ConstantReadNode
+   into `out`, dropping a leading `Object::` (Object's constants are top-level,
+   #3976). Stops at any non-constant prefix (`BLOCK::CODE`). */
+void const_path_written(const NodeTable *nt, int id, char *out, size_t cap) {
+  const char *parts[16];
+  int n = 0, cur = id;
+  while (cur >= 0 && n < 16) {
+    const char *t = nt_type(nt, cur);
+    NodeKind k = nt_kind(nt, cur);
+    const char *nm = t ? nt_str(nt, cur, "name") : NULL;
+    /* a leaf renamed to the builtin class it aliases is shown as written */
+    if (nm && nt_str(nt, cur, "written_name")) nm = nt_str(nt, cur, "written_name");
+    if (!nm || !*nm) break;
+    if (k == NK_ConstantPathNode) { parts[n++] = nm; cur = nt_ref(nt, cur, "parent"); }
+    else if (k == NK_ConstantReadNode) { parts[n++] = nm; break; }
+    else break;
+  }
+  if (n > 1 && sp_streq(parts[n - 1], "Object")) n--;
+  size_t off = 0;
+  out[0] = 0;
+  for (int i = n - 1; i >= 0; i--) {
+    int w = snprintf(out + off, off < cap ? cap - off : 0, "%s%s",
+                     i == n - 1 ? "" : "::", parts[i]);
+    if (w < 0) break;
+    off += (size_t)w;
+    if (off >= cap) { out[cap - 1] = 0; break; }
+  }
 }

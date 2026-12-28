@@ -186,6 +186,7 @@ static void fx_define_method(FxClass *c, FxMethod *m, int singleton) {
 
 static int fx_no_builtin_method(const FxClass *k, const char *name);
 static int fx_row_singleton(const char *cls, const char *name);
+static int fx_row_direct_singleton(const char *cls, const char *name);
 static int fx_row_own_singleton(const char *cls, const char *name);
 static int fx_row_method(const char *cls, const char *name);
 static int fx_kernel_private(const char *name);
@@ -927,6 +928,11 @@ static void fx_kernel_const_names(const FxClass *k, sp_PolyArray *a) {
 
 static FxClass *fx_class_by_id(sp_int cls_id) {
   if (cls_id >= FX_CLS_BASE && cls_id < FX_CLS_BASE + L.nclasses) return L.classes[cls_id - FX_CLS_BASE];
+  /* a singleton class that the kernel answered: that of the class here */
+  if (sp_sclass_id_p(cls_id)) {
+    FxClass *base = fx_class_by_id(sp_sclass_base_id(cls_id));
+    return base ? fx_meta_of(base) : NULL;
+  }
   int i = -100 - (int)cls_id;
   if (i >= 0 && i < FX_NBUILTIN_CLASSES) return fx_builtin(fx_builtin_class_names[i]);
   /* a class that only the runtime names, or a class of the kernel (host.c) */
@@ -1958,6 +1964,12 @@ static int fx_kernel_after(const FxClass *c, const FxMethod *m) {
 
 /* ---- constants ---- */
 
+/* The autoloads whose files run now (marked by fx_hook_mark) */
+static FxLoading *fx_loadings;
+
+/* Whether the running fiber is the one whose autoload of k loads the file */
+static int fx_const_loader(const FxConst *k) { return k->loading && fx_load_mine(k->loading->fiber); }
+
 static FxConst *fx_const_own(const FxClass *c, sp_sym name) {
   for (int i = 0; i < c->nconsts; i++)
     if (c->consts[i].name == name) return &c->consts[i];
@@ -1976,7 +1988,7 @@ static FxConst *fx_const_add(FxClass *c, sp_sym name, sp_RbVal v) {
     c->consts_cap = c->consts_cap ? c->consts_cap * 2 : 8;
     c->consts = realloc(c->consts, sizeof *c->consts * (size_t)c->consts_cap);
   }
-  c->consts[c->nconsts] = (FxConst){ name, v, NULL, 0, 0, fx_const_here() };
+  c->consts[c->nconsts] = (FxConst){ .name = name, .value = v, .at = fx_const_here() };
   return &c->consts[c->nconsts++];
 }
 
@@ -2031,13 +2043,20 @@ static void fx_const_set(FxClass *c, sp_sym name, sp_RbVal v) {
   }
   FxConst *k = fx_const_own(c, name);
   if (k) {
+    /* the file of an autoload defines it: only the loading fiber sees it until the file has run */
+    if (fx_const_loader(k)) {
+      k->loading->c.value = v;
+      k->loading->c.at = fx_const_here();
+      k->loading->defined = 1;
+      return;
+    }
     /* the definition that an autoload waited for; one that comes from outside the autoload is public */
     if (k->autoload && !k->loading) k->priv = 0;
     free((char *)k->autoload);
     k->autoload = NULL;
     /* a constant stays the runtime's only when its own file defines it (fx_raise_not_kind) */
     if (!k->loading) k->internal = 0;
-    k->loading = 0;
+    k->loading = NULL;
     k->value = v;
     k->at = fx_const_here();   /* the definition in the file, not the autoload call */
     return;
@@ -2100,9 +2119,16 @@ static SP_NOINLINE void fx_const_added_call(FxClass *c, sp_sym name, sp_RbVal v)
    registered or updated, 0 when the constant was already defined. */
 static int fx_autoload_set(FxClass *c, sp_sym name, const char *path) {
   FxConst *k = fx_const_own(c, name);
-  if (k && !k->autoload) return 0;
+  if (k && (!k->autoload || (fx_const_loader(k) && k->loading->defined))) return 0;
+  if (k && k->loading) {
+    /* the file of the path runs: its constant is still to come. Another path
+       takes the place of the one that runs, for the loading fiber too */
+    FxLoading *p = k->loading;
+    if (!strcmp(k->autoload, path) || fx_autoload_same(p, path)) { p->again = 1; return 1; }
+    k->loading = NULL;
+  }
   if (!k) k = fx_const_add(c, name, sp_box_nil());
-  else if (!k->loading) k->priv = 0;   /* a second autoload call makes the entry public */
+  else k->priv = 0;   /* a second autoload call makes the entry public */
   free((char *)k->autoload);
   k->autoload = strdup(path);
   k->internal = 0;
@@ -2126,7 +2152,7 @@ static const char *fx_autoload_entry(const FxClass *c, sp_sym name, int *stop) {
   FxConst *k = fx_const_own(c, name);
   if (!k || !k->autoload) return NULL;
   *stop = 1;
-  if (k->loading) return NULL;
+  if (fx_const_loader(k) || (k->loading && k->loading->again)) return NULL;
   const char *path = sp_sprintf("%s", k->autoload);   /* (a to_path of $LOAD_PATH can take the autoload away) */
   SP_GC_ROOT_STR(path);
   return fx_autoload_provided(path) ? NULL : path;
@@ -2184,7 +2210,36 @@ static void fx_autoloaded_add(const char *path) {
   fx_autoloaded[fx_nautoloaded++] = strdup(path);
 }
 
+static void fx_loading_clear_copies(const FxLoading *p) {
+  if (!p->copied) return;
+  for (int i = 0; i < L.nclasses; i++) {
+    FxClass *cls = L.classes[i];
+    for (int j = 0; j < cls->nconsts; j++)
+      if (cls->consts[j].loading == p) cls->consts[j].loading = NULL;
+  }
+}
+
+static void fx_loading_end(FxLoading *p) {
+  fx_loading_clear_copies(p);
+  FxLoading **at = &fx_loadings;
+  while (*at != p) at = &(*at)->next;
+  *at = p->next;
+  sp_Mutex_unlock(p->lock);
+  free(p->real);
+  free(p);
+}
+
+static FxConst *fx_const_find(const FxClass *c, sp_sym name, int load);
+
+/* Waits for the fiber that loads autoload constant c::name, then reads the
+   constant again: the file may have raised, and the autoload is this one's */
+static FxConst *fx_const_wait(const FxClass *c, sp_sym name, const FxConst *k) {
+  fx_load_wait(k->loading->lock);
+  return fx_const_find(c, name, 1);
+}
+
 static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
+  if (k->loading) return fx_const_wait(c, name, k);
   /* a copy: the definition of the constant in the file frees k->autoload,
      and the require reads the path after the file ran */
   const char *own = sp_sprintf("%s", k->autoload);
@@ -2193,11 +2248,25 @@ static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
   if (!internal) {
     const int provided = fx_autoload_provided(own);
     k = fx_const_own(c, name);
-    if (provided || (k && k->loading)) return k && !k->autoload ? k : NULL;
+    if (k && k->loading) return fx_const_wait(c, name, k);   /* (a to_path let another thread in) */
+    if (provided) return k && !k->autoload ? k : NULL;
   }
   const int waits = k && k->autoload, gone = !k;
   char *path = strdup(waits ? k->autoload : own);
-  if (waits) k->loading = 1;
+  FxLoading *p = NULL;
+  if (waits) {
+    p = calloc(1, sizeof *p);
+    p->of = c;
+    p->c = *k;
+    p->c.autoload = NULL;
+    p->path = path;
+    p->next = fx_loadings;
+    fx_loadings = p;
+    p->lock = sp_Mutex_new();
+    p->fiber = sp_fiber_current_uid();
+    (void)sp_Mutex_try_lock(p->lock);   /* (a new mutex: taken at once) */
+    k->loading = p;
+  }
   const int depth = fx_fs()->depth;
   FX_TRY_PUSH();
   if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
@@ -2213,19 +2282,34 @@ static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
     free(path);
   } else {
     FX_TRY_LANDED(depth);
+    /* a file that raised leaves the autoload, also where it defined the constant first */
     k = waits ? fx_const_own(c, name) : NULL;
-    if (k) {
-      k->loading = 0;
-      /* a file that raised leaves the autoload, also where it defined the constant first */
-      if (!k->autoload)
-        *k = (FxConst){ .name = name, .value = sp_box_nil(), .autoload = path, .internal = internal, .at = k->at,
-                        .provided = k->provided, .priv = priv }, path = NULL;
+    if (k && k->loading == p) {
+      k->loading = NULL;
+      k->priv = (uint8_t)priv;
     }
+    if (p) fx_loading_end(p);
     free(path);
     if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
     fx_reraise(fx_caught());
   }
   k = fx_const_own(c, name);   /* the file may have grown the table */
+  if (p) {
+    const int other = k && k->loading && k->loading != p;
+    /* the file has run: what it defined is there for the other threads */
+    if (k && k->loading == p) {
+      if (p->defined) {
+        const uint8_t pv = k->priv;
+        free((char *)k->autoload);
+        *k = p->c;
+        k->priv = pv;
+      }
+      k->loading = NULL;
+    }
+    fx_loading_end(p);
+    /* another fiber loads the file of an autoload that was set while this one ran */
+    if (other) return fx_const_find(c, name, 1);
+  }
   /* the constant stays private whatever its file did to the visibility */
   if (k && priv && waits) k->priv = 1;
   if (!k && gone) {
@@ -2241,21 +2325,35 @@ static FxConst *fx_const_load(FxClass *c, sp_sym name, FxConst *k) {
 }
 
 /* The own constant of c for a read (load: an autoload loads its file) or
-   for defined? (an autoload counts as defined). NULL when c has none, and
-   while the file of an autoload runs: the constant is not defined until
-   the file defines it. */
+   for defined? (an autoload counts as defined). NULL when c has none. While
+   the file of an autoload runs, the constant is the file's definition for
+   the loading fiber, and a pending autoload for another thread, which waits
+   for it to read. */
 static int fx_const_autoload_dead(const FxClass *c, sp_sym name) {
   const FxConst *k = fx_const_own(c, name);
-  return k && k->autoload && (k->loading || fx_autoload_provided(k->autoload));
+  if (!k || !k->autoload) return 0;
+  if (fx_const_loader(k)) return !k->loading->defined;
+  return fx_autoload_provided(k->autoload);
+}
+
+/* (out of line: a read of a constant that is no autoload stays small) */
+static __attribute__((noinline)) FxConst *fx_const_find_autoload(const FxClass *c, sp_sym name, FxConst *k, int load) {
+  if (k->loading) {
+    if (fx_const_loader(k)) return k->loading->defined ? &k->loading->c : NULL;
+    if (!load) return k;
+    /* (a require of this fiber runs the file, and waiting would wait for itself) */
+    if (fx_autoload_running_here(k->loading, k->autoload)) return NULL;
+    return fx_const_load((FxClass *)c, name, k);
+  }
+  if (load) return fx_const_load((FxClass *)c, name, k);
+  /* (a question is false for a provided feature, also where a to_path has just defined the constant, as in CRuby) */
+  return fx_autoload_provided(k->autoload) ? NULL : fx_const_own(c, name);
 }
 
 static FxConst *fx_const_find(const FxClass *c, sp_sym name, int load) {
   FxConst *k = fx_const_own(c, name);
   if (!k || !k->autoload) return k;
-  if (k->loading) return NULL;
-  if (load) return fx_const_load((FxClass *)c, name, k);
-  /* (a question is false for a provided feature, also where a to_path has just defined the constant, as in CRuby) */
-  return fx_autoload_provided(k->autoload) ? NULL : fx_const_own(c, name);
+  return fx_const_find_autoload(c, name, k, load);
 }
 
 /* A direct subclass of Set includes Set::SubclassCompatible, as CRuby's does (the package defines the module) */
@@ -2539,7 +2637,7 @@ static int fx_const_lookup_load(const FxNest *nest, const FxClass *cref, sp_sym 
   for (const FxNest *n = nest; n; n = n->outer) {
     /* defined? answers for an autoload of a scope whatever its file did, as in CRuby */
     const FxConst *a = load ? NULL : fx_const_own(n->klass, name);
-    if (a && a->autoload) { *out = sp_box_nil(); return 1; }
+    if (a && a->autoload && !fx_const_loader(a)) { *out = sp_box_nil(); return 1; }
     FxConst *c = fx_const_find(n->klass, name, load);
     if (c) { *out = c->value; return 1; }
     FxClass *b = NULL;
@@ -3085,7 +3183,8 @@ static sp_RbVal fx_ivar_holder(sp_RbVal self) {
   }
   sp_RbVal holder = fx_new_object(fx_builtin("Object"));
   SP_GC_ROOT_RBVAL(holder);
-  sp_PolyArray_push(fx_class_ivars, self);
+  /* (by the class found, which a singleton class of the kernel has another id than) */
+  sp_PolyArray_push(fx_class_ivars, exc ? self : fx_class_box(c));
   sp_PolyArray_push(fx_class_ivars, holder);
   return holder;
 }
@@ -3348,7 +3447,7 @@ static sp_RbVal fx_ivar_remove(sp_RbVal self, sp_RbVal namev) {
   if (fx_ivar_in_map(self, h)) {
     if (!sp_bivar_defined(self, sp_sym_intern(name)))
       fx_bad_name(self, namev, name, sp_sprintf("instance variable %s not defined", name));
-    return sp_bivar_remove_obj(sp_bivar_key(self), sp_sym_intern(name));
+    return sp_bivar_remove_obj(sp_bivar_key(self), sp_sym_intern(name), self);
   }
   int slot = o ? fx_ivar_slot(fx_class_by_id(o->cls_id), sp_sym_intern(name), 0) : -1;
   if (slot < 0 || !o->iv || slot >= o->iv->len || fx_ivar_gone(o->iv->data[slot])) {
@@ -4037,9 +4136,8 @@ static sp_RbVal fx_hook_eql_user(const char *op, sp_RbVal a, sp_RbVal b, sp_bool
 static sp_RbVal fx_hook_coerce_u(const char *op, sp_RbVal num, sp_RbVal obj, sp_bool *handled) {
   SP_GC_ROOT_RBVAL(num);
   SP_GC_ROOT_RBVAL(obj);
-  FxMethod *m = fx_find_method(fx_lookup_class(obj), sp_sym_intern("coerce"));
-  if (!m) return sp_box_nil();
-  sp_RbVal pair = fx_invoke(m, obj, 1, &num);
+  sp_RbVal pair;
+  if (!fx_check_funcall(obj, "coerce", 1, &num, &pair)) return sp_box_nil();
   SP_GC_ROOT_RBVAL(pair);
   /* a comparison goes on with a nil answer, as CRuby's does */
   if (pair.tag == SP_TAG_NIL && sp_coerce_cmp_op_p(op)) return sp_box_nil();
@@ -4104,6 +4202,12 @@ static int fx_hook_class_is_module(sp_Class c) {
 
 static void fx_hook_mark(void) {
   fx_time_zones_mark();
+  for (const FxLoading *p = fx_loadings; p; p = p->next) {
+    if (p->lock) sp_gc_mark(p->lock);
+    sp_mark_rbval(p->c.value);
+  }
+  for (int i = 0; i < L.nsources; i++)
+    if (L.sources[i]->lock) sp_gc_mark(L.sources[i]->lock);
   for (int i = 0; i < L.nclasses; i++)
     for (int j = 0; j < L.classes[i]->nconsts; j++) sp_mark_rbval(L.classes[i]->consts[j].value);
   for (int i = 0; i < L.nbuiltins; i++)
@@ -5182,12 +5286,14 @@ static void fx_copy_added(sp_RbVal dv, const FxMethodTable *t) {
   }
 }
 
-/* The path of a pending autoload is freed with its entry, so that of the copy is its own. */
+/* The path of a pending autoload is freed with its entry, so that of the copy
+   is its own. A copy made while the file runs shares its loading state until
+   the file ends (fx_loading_end). */
 static void fx_copy_autoloads(FxClass *d) {
   for (int i = 0; i < d->nconsts; i++) {
     if (!d->consts[i].autoload) continue;
     d->consts[i].autoload = strdup(d->consts[i].autoload);
-    d->consts[i].loading = 0;
+    if (d->consts[i].loading) d->consts[i].loading->copied = 1;
   }
 }
 
@@ -5510,25 +5616,30 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     if (mask && name[strlen(name) - 1] == '?' && (argc == 1 || argc == 2)) {
       const char *mn = fx_name_arg(argv[0]);
       const sp_sym ms = sp_sym_intern(mn);
-      FxMethod *m = fx_find_smethod(k->attached, ms);
+      const int inherit = argc == 1 || sp_poly_truthy(argv[1]);
+      FxMethod *m = inherit ? fx_find_smethod(k->attached, ms) : fx_table_get(&k->attached->smethods, ms);
+      if (m && m->kind == FX_M_UNDEF) m = NULL;
       /* past the singleton classes, the methods of Module or Class: of the program, then the builtin ones */
-      const int up = !m && !fx_undef_in(k->attached, ms, 1) && (argc == 1 || sp_poly_truthy(argv[1]));
+      const int up = inherit && !m && !fx_undef_in(k->attached, ms, 1);
       const FxClass *of = fx_builtin(k->attached->is_module ? "Module" : "Class");
       if (up) m = fx_find_method(of, ms);
       int vis = m ? (int)m->vis : -1;
-      if (up && !m && !fx_undef_in(of, ms, 0)) {
+      if (!m && (up || (!inherit && k->attached->cls_id < FX_CLS_BASE && !fx_table_get(&k->attached->smethods, ms))) &&
+          !(up && fx_undef_in(of, ms, 0))) {
         /* (a builtin class has its own first, Kernel.puts and File.open, and Integer has no new) */
         const FxClass *own = k->attached;
-        while (own && own->cls_id >= FX_CLS_BASE) own = own->super;
+        if (inherit) while (own && own->cls_id >= FX_CLS_BASE) own = own->super;
+        const int own_sing = own && own->cls_id < FX_CLS_BASE &&
+                             (inherit ? fx_row_own_singleton(own->name, mn) : fx_row_direct_singleton(own->name, mn));
         const int function = fx_kernel_private(mn);
         const int hook = !strncmp(mn, "initialize", 10) || !strcmp(mn, "respond_to_missing?") || !strcmp(mn, "pp") ||
                          !strcmp(mn, "gem");
-        if ((own && fx_row_own_singleton(own->name, mn)) || (function && own && !strcmp(own->name, "Kernel") && !hook) ||
-            fx_rs_instance(of->name, mn))
+        if (own_sing || (function && own && !strcmp(own->name, "Kernel") && !hook) ||
+            (up && fx_rs_instance(of->name, mn)))
           vis = (!strcmp(mn, "new") && !fx_rs_responds(fx_class_box(k->attached), mn)) ||
                         (!strcmp(mn, "allocate") && !strcmp(k->attached->name, "Module"))
                     ? -1 : FX_VIS_PUBLIC;
-        else if (function || fx_module_private(fx_class_box(k->attached), mn))
+        else if (up && (function || fx_module_private(fx_class_box(k->attached), mn)))
           vis = FX_VIS_PRIVATE;
       }
       *out = sp_box_bool(vis >= 0 && ((mask >> vis) & 1));
@@ -6171,7 +6282,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
          e = inherit ? fx_anc_next(e) : NULL) {
       const FxClass *c = e->mod;
       for (int j = 0; j < c->nconsts; j++) {
-        if (c->consts[j].loading || c->consts[j].priv) continue;
+        if (c->consts[j].priv) continue;
         fx_names_push(a, c->consts[j].name);
       }
       /* the builtin classes and modules, which Object answers by name
@@ -6206,7 +6317,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
       if (!c) { *out = fx_class_box(b); return 1; }
     }
     if (!c) sp_raise_cls("NameError", sp_sprintf("constant %s::%s not defined", kc->name, cn));
-    *out = c->autoload ? sp_box_nil() : c->value;
+    *out = fx_const_loader(c) && c->loading->defined ? c->loading->c.value : c->autoload ? sp_box_nil() : c->value;
     free((char *)c->autoload);
     memmove(c, c + 1, sizeof *c * (size_t)(&kc->consts[kc->nconsts] - (c + 1)));
     kc->nconsts--;
