@@ -598,7 +598,8 @@ typedef struct {
                        needing names, which a call's site carries, 1 for another name, 0 for none */
   int reachable;    /* method name is referenced somewhere (else dead code) */
   /* how compute_reachable reached it: by a call that passes a count of
-     arguments it cannot take (miscalled, the "\x09<scope>" mark), or by
+     arguments it cannot take (miscalled, the "\x09<scope>" mark or a
+     "\x04<count>m <name>" one), or by
      anything else (called); see comp_scope_only_miscalled. Sent: by an arm
      of a computed send, or a class method by a call on a receiver nothing is
      known of, which name every method it could be; see comp_scope_only_sent */
@@ -2215,6 +2216,8 @@ typedef struct {
   /* the operand-order record (order_plan.c): per operand list, where each
      operand is evaluated; built by the analysis phase operand_order */
   struct OrderFacts *order;
+  /* per-Compiler scope/mixin/ivar caches (analyze_scope.c; freed in analyze_scope_caches_free) */
+  struct AnScopeCaches *an_scope;
   /* per class, whether its class object can be a value
      (comp_class_may_be_value), built for the node and class counts kept */
   unsigned char *cls_value;
@@ -2228,6 +2231,8 @@ typedef struct {
      under, as of the node table it was made for (analyze_util.c,
      program_writes_const_in; NULL before the first ask) */
   struct ConstPairs *const_pairs;
+  /* per-Compiler analysis-pass caches (analyze_pass.c; freed in analyze_pass_caches_free) */
+  struct AnPassCaches *an_pass;
   /* the inline hint's call counts (codegen.c, mih_count_calls): the first
      scope of each name, hashed (mih_head, mih_cap slots), and each scope's
      first scope of its name (mih_first) */
@@ -3717,6 +3722,8 @@ int cr_recv_holds_no_answering_class(Compiler *c, int id, const char *nm);
    class's too, which says nothing. A receiver a pass copied after the facts
    is asked of as the one it is a copy of. */
 int cr_recv_unknown(Compiler *c, int id);
+/* Does a call of argc positional arguments (-1: not known) raise ArgumentError before the body of mi runs? */
+int cr_miscalls(Compiler *c, int mi, int argc);
 /* May node's value be an OpenStruct (an OpenStruct.new reaches it, or the
    walk has no answer for it), in a program that requires "ostruct"? */
 int cls_fact_may_ostruct(Compiler *c, int node);
@@ -3770,6 +3777,12 @@ void comp_poly_candidates_reset(void);
    each with the scope comp_cmethod_in_chain gives (`cls`, `mi`; the other
    fields unused). Memoized under the same stamps as comp_poly_candidates. */
 const PolyCand *comp_cmethod_candidates(Compiler *c, const char *name, int *n);
+/* True if any class or module defines class method `name`. */
+static inline int comp_cmethod_defined(Compiler *c, const char *name) {
+  int n = 0;
+  comp_cmethod_candidates(c, name, &n);
+  return n > 0;
+}
 /* The same for the call `id`, less the classes/modules its receiver never
    holds as a class value (cls_fact_excludes_class_value). */
 const PolyCand *comp_cmethod_candidates_at(Compiler *c, int id, const char *name, int *n);
@@ -4271,9 +4284,9 @@ void class_pin_ivar_nilable(ClassInfo *ci, const char *name);
 void analyze_caches_free(Compiler *c);              /* analyze.c */
 void an_rat_rw_free(Compiler *c);                   /* analyze_infer.c */
 void analyze_infer_caches_free(Compiler *c);        /* analyze_infer.c */
-void analyze_scope_caches_free(const Compiler *c);    /* analyze_scope.c */
+void analyze_scope_caches_free(Compiler *c);        /* analyze_scope.c */
 void analyze_desugar_caches_free(const Compiler *c);  /* analyze_desugar.c */
-void analyze_pass_caches_free(const Compiler *c);     /* analyze_pass.c */
+void analyze_pass_caches_free(Compiler *c);           /* analyze_pass.c */
 
 /* Core Compiler/Scope/Class queries (compiler.c) */
 int is_descendant(Compiler *c, int k, int anc);

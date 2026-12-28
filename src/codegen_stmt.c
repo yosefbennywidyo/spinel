@@ -1110,7 +1110,7 @@ void emit_system_call(Compiler *c, int id, const int *argv, int argc, Buf *b) {
      the native argument vector, so a conversion failure can't leak it. */
   buf_printf(b, " for (sp_int _i = _t%d.tag == SP_TAG_NIL ? 0 : 1; _i < _t%d->len; _i++)"
                 " sp_PolyArray_set(_t%d, _i, sp_system_arg_box(_t%d->data[_i]));", tp, ta, ta, ta);
-  buf_printf(b, " const char **_t%d = (const char **)malloc(sizeof(char *) * (size_t)(_t%d->len + 1));", tv, ta);
+  buf_printf(b, " sp_command_ask(); const char **_t%d = (const char **)malloc(sizeof(char *) * (size_t)(_t%d->len + 1));", tv, ta);
   buf_printf(b, " for (sp_int _i = 0; _i < _t%d->len; _i++) _t%d[_i] = sp_rbval_string_bytes(_t%d->data[_i]);", ta, tv, ta);
   buf_printf(b, " _t%d[_t%d->len] = NULL; sp_RbVal _t%d = sp_system_answer(sp_system_prog_env_args(_t%d,"
                 " _t%d.tag == SP_TAG_NIL ? NULL : sp_rbval_string_bytes(_t%d), (int)_t%d->len, _t%d)); free(_t%d); _t%d; })",
@@ -2310,6 +2310,17 @@ static int strbuf_chain_user_target(Compiler *c, int v, int base, int splat) {
   for (int cur = nt_paren_single(c->nt, v); cur >= 0 && cur != base; cur = nt_paren_single(c->nt, nt_ref(nt, cur, "receiver")))
     if (nt_kind(nt, cur) != NK_CallNode || (splat && call_takes_splat(nt, cur)) || cplan_targets(c, cur, tg, CPT_MAX) != 0)
       return 1;
+  return 0;
+}
+
+/* Does call id, or a call its receiver chain is made of (`s << a << b`), run NilClass's method of the name when its
+   receiver is nil (cplan_nil_scalar_reach)? */
+static int str_chain_reaches_nil_def(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (comp_core_class(c, CORE_NILCLASS) < 0) return 0;
+  for (int cur = nt_paren_single(nt, id); cur >= 0 && nt_kind(nt, cur) == NK_CallNode;
+       cur = nt_paren_single(nt, nt_ref(nt, cur, "receiver")))
+    if (cplan_nil_scalar_reach(c, cur)) return 1;
   return 0;
 }
 
@@ -24490,7 +24501,7 @@ static int emit_tail_iter_call(Compiler *c, int id, Buf *b, int indent, const No
 static int emit_tail_str_mutate_call(Compiler *c, int id, Buf *b, int indent, const NodeTable *nt) {
   int srecv = nt_ref(nt, id, "receiver");
   const char *snm = nt_str(nt, id, "name");
-  if (srecv < 0 || !snm) return 0;
+  if (srecv < 0 || !snm || str_chain_reaches_nil_def(c, id)) return 0;
   int sself = (sp_streq(snm, "concat") || sp_streq(snm, "replace") ||
                sp_streq(snm, "insert") || sp_streq(snm, "prepend")) &&
               nt_kind(nt, srecv) == NK_LocalVariableReadNode;
@@ -25382,6 +25393,8 @@ static int emit_array_mutate_stmt_dispatch(Compiler *c, int id, Buf *b, int inde
   return emit_array_mutate_stmt_body(c, id, b, indent);
 }
 int emit_array_mutate_stmt(Compiler *c, int id, Buf *b, int indent) {
+  /* a String that may be nil, for a name the program's NilClass has: the value form dispatches it boxed */
+  if (str_chain_reaches_nil_def(c, id)) return 0;
   /* a String mutator on a String method answering its receiver or nil on a
      handle takes the value form, which holds that handle */
   if (push_stmt_takes_value_form(c, id)) return 0;

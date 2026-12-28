@@ -11847,6 +11847,7 @@ sp_PolyArray *sp_sock_addr_rl(sp_File *f, int peer, int rl) {
   if (rl < 0) rl = f->rev_lookup;
   int named = 0;
   if (rl && port > 0) {
+    sp_offload_ask();
     named = sp_net_sock_host(sp_io_fd_use(f), peer, host, (int)sizeof host) == 0;
     sp_io_fd_unuse(f);
   }
@@ -24122,7 +24123,7 @@ sp_ObjRange *sp_orange_new_typed(sp_RbVal f, sp_RbVal l, sp_int x) {
 sp_bool sp_orange_eq(const sp_ObjRange *a, const sp_ObjRange *b) {
   if (!a || !b) return a == b;
   SP_GC_ROOT(a); SP_GC_ROOT(b);
-  return a->excl == b->excl && sp_poly_eq(a->first, b->first) && sp_poly_eq(a->last, b->last);
+  return a->excl == b->excl && sp_poly_rb_equal(a->first, b->first) && sp_poly_rb_equal(a->last, b->last);
 }
 /* Range#eql?: the ends by their eql?, not their == (an object whose class
    defines <=> but not eql? is eql? only to itself) */
