@@ -131,7 +131,7 @@ static TyKind seed_builtin_kind(const char *name) {
    Recorded here because the '?' is gone by the time the type is returned. */
 static int seed_obj_array_class(Compiler *c, const char *tok);
 static int seed_nested_array_req(const char *tok);
-int class_builtin_parent(Compiler *c, int cid);   /* codegen.c */
+/* class_builtin_parent is declared in compiler.h. */
 
 /* objunion_A|B (`A | B`, with a trailing '?' for `(A | B)?`): the slot
    holds an object of one of those classes. Where they are all the program's
@@ -694,9 +694,10 @@ static int class_leaf_check(const VpLeaf *leaf, void *ud) {
       (nt_is_const_ref_kind(nt_kind(nt, leaf->node)))) {
     const char *nm = nt_str(nt, leaf->node, "name");
     if (nm && const_node_class_index(k->c, leaf->node) >= 0) {
-      if (!strstr(k->names, nm) && strlen(k->names) + strlen(nm) + 3 < k->cap) {
-        if (*k->names) strcat(k->names, ", ");
-        strcat(k->names, nm);
+      size_t cur = strlen(k->names), nlen = strlen(nm);
+      if (!strstr(k->names, nm) && cur + nlen + 3 < k->cap) {
+        if (cur) { k->names[cur++] = ','; k->names[cur++] = ' '; }
+        memcpy(k->names + cur, nm, nlen + 1);
       }
       return 0;
     }
@@ -3174,7 +3175,7 @@ static void strict_rbs_check_ivars(Compiler *c) {
                                      &reported, &nreported, &marks, &nmarks);
     }
     else if (nk == NK_CallNode) {
-      if (nt_int(nt, id, "rt_probe", 0)) continue;
+      if (nt_pass_flag(nt, id, NT_PF_RT_PROBE)) continue;
       const Scope *in = comp_scope_of(c, id);
       if (in && in->name && !in->reachable) continue;
       const char *nm = nt_str(nt, id, "name");
@@ -3442,7 +3443,7 @@ static void strict_rbs_check_calls(Compiler *c) {
   char _sn1[192], _sn2[192];
   unsigned char *param_reported = sp_xcalloc((size_t)(c->nscopes > 0 ? c->nscopes : 1) * 64, 1);
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
-    if (nt_int(nt, id, "rt_probe", 0)) continue;
+    if (nt_pass_flag(nt, id, NT_PF_RT_PROBE)) continue;
     const char *name = nt_str(nt, id, "name");
     if (!name) continue;
     const Scope *in = comp_scope_of(c, id);
@@ -3890,7 +3891,7 @@ void check_seed_contradictions(Compiler *c) {
      mapping in doubt, and a false error breaks a working build. */
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     /* a respond_to? probe (`recv.m(recv)`) is analysis-only and never emitted */
-    if (nt_int(nt, id, "rt_probe", 0)) continue;
+    if (nt_pass_flag(nt, id, NT_PF_RT_PROBE)) continue;
     const char *name = nt_str(nt, id, "name");
     if (!name) continue;
     /* not every call: one in a method codegen drops as dead is never emitted, and its arguments carry only what no caller bound */
