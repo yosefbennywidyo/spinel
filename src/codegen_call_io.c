@@ -1606,8 +1606,9 @@ static void emit_poly_io_desc_ctrl(Compiler *c, int id, const NodeTable *nt, con
   for (int ai = first_int; ai < argc && dc->op != DESC_IOCTL; ai++)
     if (theld[ai] && ai == 0 && offt)
       buf_printf(b, "sp_int _t%d = sp_poly_arg_int_chk_w(_t%d, 2); ", targ[ai], theld[ai]);
-    else if (theld[ai])
-      buf_printf(b, "sp_int _t%d = sp_poly_arg_int_chk(_t%d); ", targ[ai], theld[ai]);
+    else if (theld[ai])   /* (sysseek's second may be :SET, :CUR or :END) */
+      buf_printf(b, "sp_int _t%d = %s(_t%d); ", targ[ai],
+                 ai == 1 && dc->op == DESC_SYSSEEK ? "sp_io_whence" : "sp_poly_arg_int_chk", theld[ai]);
   switch (dc->op) {
   case DESC_POS_SET: case DESC_LINENO_SET: {
     int po = repr_opt_producer(c, id);
@@ -2054,6 +2055,8 @@ int emit_call_poly_io_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
         (argc == 0 && boxed_stat_pred(name) >= 0 && !comp_name_answered(c, name, 1))))
     return 0;
   if (poly_io_has_user_candidate(c, id, name, argc)) return 0;
+  /* (an assignment beside an attribute of the name: the writers' switch, which has an IO's arm) */
+  if (pa && pa->op == PIO_TIMEOUT_SET && call_is_setter_assign(nt, id) && attr_writer_named(c, id, -1, name)) return 0;
   int tio2 = ++g_tmp;
   char tio[32]; snprintf(tio, sizeof tio, "_t%d", tio2);
   const BuiltinOp *lop = cplan_builtin_op_row(c, id, TY_IO, name, 0, NULL);
