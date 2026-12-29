@@ -7,8 +7,13 @@ Fluxpinel is a Ruby implementation with two engines on one runtime:
   program ahead of time (AOT) to native code
 
 A project starts in the interpreter, with no settings. It gets faster when
-you add settings. You do not change the source to move a part to native
-code.
+spinel compiles a larger part of it. The settings name that part, and the
+source has no mark for it. spinel does not compile each form of Ruby.
+`xpin check` tells the places that spinel refuses. Write those places
+again, or keep their file out of the native part.
+
+[docs/guidelines/concept.md](docs/guidelines/concept.md) tells what
+Fluxpinel is for.
 
 ```sh
 ruby app.rb        # the interpreter: no settings, no build
@@ -19,7 +24,7 @@ xpin run           # run the program the fastest way that is ready
 ## From the interpreter to native code, one step at a time
 
 Each step adds lines to the settings. A step does not change the lines of
-the step before it, and it does not change the source. Remove the lines,
+the step before it, and it adds no mark to the source. Remove the lines,
 and the project is at the step before.
 
 ### Step 0: no settings
@@ -102,9 +107,10 @@ from the same `spin.toml`. The result is a binary of spinel alone.
 
 ### What each step keeps
 
-- **The source is the same at each step.** A file of the native part also
+- **The source does not name its step.** A file of the native part also
   runs in the interpreter. The settings name the native part, and the
-  source does not.
+  source does not. A file with a place that spinel refuses needs a
+  change before it goes to the native part. `xpin check` lists the lines.
 - **A step up does not break a call.** The interpreter calls each public
   method of a compiled class, with its keywords and its block. When
   spinel does not export a method (a private method is one example), the
@@ -529,6 +535,21 @@ The packages `racc` and `sqlite3` of spinel compile a C extension, which
 Fluxpinel does not load: the require of the extension is a LoadError.
 `require "racc/parser"` then runs the parser of racc in Ruby, and
 `require "sqlite3"` fails.
+
+These libraries give different results in the interpreter and in
+compiled code. The interpreter has features that the package lacks.
+Compiled code raises `NotImplementedError` for such a feature.
+
+- `erb`: the interpreter has all of ERB. The only Ruby code that
+  compiled code runs in a tag is a name (`<%= name %>`), with
+  `result_with_hash`.
+- `yaml` (`psych`): the interpreter loads and dumps values that need a
+  tag, such as an object of the program, a Regexp or a Range. Compiled
+  code does not. It loads a Time and a Date, and does not dump them.
+
+`xpin compile` does not tell this difference. This is a defect of
+Fluxpinel. [docs/work_items.md](docs/work_items.md), section 7, tells
+what is not decided.
 
 A name that none of them has is the file of a gem of RubyGems.
 `GEM_HOME` and `GEM_PATH` name the directories of the gems. With
