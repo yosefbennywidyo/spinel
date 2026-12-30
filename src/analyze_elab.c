@@ -330,8 +330,9 @@ static int elab_block_call(Compiler *c, int n) {
   int runs = b >= 0 && nt_kind(nt, b) == NK_BlockNode ? elab_block_when(c, n, 0) : ELAB_BLK_LATER;
   return runs == ELAB_BLK_NOW || (runs == ELAB_BLK_ASSUMED && !elab_opens_frame(nt, n));
 }
-/* Is n such a call, or a call or a literal whose receiver, arguments or elements hold one, `Box.new(2.times { })`,
-   `[2.times { }]` (the parts elab_child takes onto the path for it)? */
+/* Is n such a call, or a class or module body, or a call, a literal or a parenthesized or `begin` list whose
+   receiver, arguments, elements or statements hold one, `Box.new(2.times { })`, `[2.times { }]`,
+   `f((class K; public :m; end; 1))` (the parts elab_child takes onto the path for it)? */
 static int elab_holds_block_call(Compiler *c, int n, int depth) {
   const NodeTable *nt = c->nt;
   if (n < 0 || depth > 32) return 0;
@@ -341,6 +342,15 @@ static int elab_holds_block_call(Compiler *c, int n, int depth) {
     int ac = 0;
     const int *av = nt_call_args(nt, n, &ac);
     for (int i = 0; i < ac; i++) if (elab_holds_block_call(c, av[i], depth + 1)) return 1;
+    return 0;
+  }
+  if (k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return 1;
+  if (k == NK_ParenthesesNode) return elab_holds_block_call(c, nt_ref(nt, n, "body"), depth + 1);
+  if (k == NK_BeginNode) return elab_holds_block_call(c, nt_ref(nt, n, "statements"), depth + 1);
+  if (k == NK_StatementsNode) {
+    int sn = 0;
+    const int *sb = nt_arr(nt, n, "body", &sn);
+    for (int i = 0; i < sn; i++) if (elab_holds_block_call(c, sb[i], depth + 1)) return 1;
     return 0;
   }
   if (k == NK_AssocNode) return elab_holds_block_call(c, nt_ref(nt, n, "value"), depth + 1);
