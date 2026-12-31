@@ -194,7 +194,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: "props", cmd: "make -j$(nproc) build/spinel-work && make gate-props" }
+          - { leg: "props", cmd: "make -j$(nproc) build/spinel-work && make -k gate-props" }
           - { leg: "bench", cmd: "make gate-bench" }
           - { leg: "optcarrot", cmd: "make gate-optcarrot" }
           - { leg: "rubyboy", cmd: "make gate-rubyboy" }
