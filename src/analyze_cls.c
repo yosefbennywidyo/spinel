@@ -10351,6 +10351,9 @@ int cls_fact_may_ostruct(Compiler *c, int node) {
 /* See compiler.h. */
 int cls_fact_excludes(Compiler *c, int recv, int k) {
   const ClsSet *s = cls_fact_node(c, recv);
+  /* (an object with accessors of its own stays on an earlier link's accessor class until the next statement moves
+     it, whatever link its binding is typed as: such a class is asked about as the program's class it is of) */
+  if (k >= 0 && k < c->nclasses && c->classes[k].sg_self == 2) return 0;
   if (!s || !cls_fact_bounded(c, k)) return 0;
   /* A receiver no value reaches (a call in code nothing runs) excludes no
      class: its call keeps binding every method of the name, as it did

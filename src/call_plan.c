@@ -13932,6 +13932,9 @@ int cplan_obj_responds(Compiler *c, int cid, const char *qm, int id) {
    to the class Ruby sees). */
 int cplan_slot_may_hold(Compiler *c, int k, int cid) {
   if (is_descendant(c, k, cid)) return 1;
+  /* (an object with accessors of its own is of its link's accessor class, on whichever link it has reached) */
+  if (k >= 0 && c->classes[k].sg_self == 2 && cid >= 0 && c->classes[cid].is_singleton_of) k = c->classes[k].parent;
+  if (k == cid) return 1;
   for (int p = cid; p >= 0 && c->classes[p].is_singleton_of; )
     if ((p = c->classes[p].parent) == k) return 1;
   return 0;
