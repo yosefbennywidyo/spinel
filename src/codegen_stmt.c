@@ -75,7 +75,10 @@ static int operand_raises(Compiler *c, int node, int nav) {
   const NodeTable *nt = c->nt;
   for (int d = 0; d < 64; d++) {
     node = nt_paren_single(nt, node);
-    if (node < 0 || nt_kind(nt, node) != NK_CallNode || repr_as_ty(c, node) != TY_UNKNOWN) return 0;
+    if (node < 0 || repr_as_ty(c, node) != TY_UNKNOWN) return 0;
+    /* a call or super of no type into a method that answers nothing, `def w = super + 1` with no parent */
+    if ((nt_kind(nt, node) == NK_CallNode || nt_is_super_kind(nt_kind(nt, node))) && call_answers_no_value(c, node)) return 1;
+    if (nt_kind(nt, node) != NK_CallNode) return 0;
     if (arg_static_nomethod(c, node)) return 1;
     const char *nm = nt_str(nt, node, "name");
     int recv = nt_ref(nt, node, "receiver"), argc = 0;
