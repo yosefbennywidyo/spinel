@@ -6064,6 +6064,14 @@ spinel: test/reject/super_initialize_rescue_mod_return_parens.rb:17: unsupported
 spinel: test/reject/super_initialize_rescue_mod_ternary.rb:18: unsupported value of `super` in initialize: initialize is compiled to return nothing, so the parent's last value is not there to answer (see docs/limitations.md)
 == test/reject/super_initialize_rescue_mod_ternary.rb [promote] rc=1
 spinel: test/reject/super_initialize_rescue_mod_ternary.rb:18: unsupported value of `super` in initialize: initialize is compiled to return nothing, so the parent's last value is not there to answer (see docs/limitations.md)
+== test/reject/super_into_method_missing_hook_defined_later.rb [default] rc=1
+spinel: test/reject/super_into_method_missing_hook_defined_later.rb:11: unsupported puts argument: node N (ForwardingSuperNode)
+spinel: test/reject/super_into_method_missing_hook_defined_later.rb:19: unsupported puts argument: node N (ForwardingSuperNode)
+spinel: 2 refusals, nothing written
+== test/reject/super_into_method_missing_hook_defined_later.rb [promote] rc=1
+spinel: test/reject/super_into_method_missing_hook_defined_later.rb:11: unsupported puts argument: node N (ForwardingSuperNode)
+spinel: test/reject/super_into_method_missing_hook_defined_later.rb:19: unsupported puts argument: node N (ForwardingSuperNode)
+spinel: 2 refusals, nothing written
 == test/reject/super_itself_reopened_string.rb [default] rc=1
 spinel: test/reject/super_itself_reopened_string.rb:4: `super` in an `itself` method of a reopened String is unsupported
 == test/reject/super_itself_reopened_string.rb [promote] rc=1

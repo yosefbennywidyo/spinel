@@ -89,9 +89,12 @@ static int operand_raises(Compiler *c, int node, int nav) {
 }
 /* A call or super of no type into a method that answers nothing, `def w = super + 1` with no parent: `puts w`,
    and a `return w` through an ensure, run it and read no value. (Not a condition's question: a respond_to? that
-   reaches such a respond_to_missing? stays refused there.) */
+   reaches such a respond_to_missing? stays refused there. Nor a super where
+   CRuby may call a method_missing Spinel does not dispatch: running it would
+   raise NoMethodError instead, so it stays refused too.) */
 int operand_has_no_value(Compiler *c, int node) {
   node = nt_paren_single(c->nt, node);
+  if (node >= 0 && nt_is_super_kind(nt_kind(c->nt, node)) && cplan_super_needs_method_missing(c, node)) return 0;
   return node >= 0 && repr_as_ty(c, node) == TY_UNKNOWN &&
          (nt_kind(c->nt, node) == NK_CallNode || nt_is_super_kind(nt_kind(c->nt, node))) && call_answers_no_value(c, node);
 }
